@@ -6,7 +6,14 @@ const POLL_MS = 15_000
 
 export type ApiStatus =
   | { state: 'checking' }
-  | { state: 'online'; storage?: StorageBackend; version: string }
+  | {
+      state: 'online'
+      storage?: StorageBackend
+      version: string
+      webSearchAvailable?: boolean
+      webSearchDisabledReason?: 'auth_required' | 'missing_api_key' | null
+      webMaxQueries?: number
+    }
   | { state: 'offline' }
 
 /** Polls `/api/status` so the header can say whether scans will work, and
@@ -20,7 +27,14 @@ export function useApiStatus(): { status: ApiStatus; retry: () => void } {
     getStatus()
       .then((res) => {
         if (mine === seq.current) {
-          setStatus({ state: 'online', storage: res.storage, version: res.version })
+          setStatus({
+            state: 'online',
+            storage: res.storage,
+            version: res.version,
+            webSearchAvailable: res.web_search_available,
+            webSearchDisabledReason: res.web_search_disabled_reason,
+            webMaxQueries: res.web_max_queries,
+          })
         }
       })
       .catch(() => {

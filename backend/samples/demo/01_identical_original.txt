@@ -1,0 +1,2 @@
+Academic plagiarism detection systems evaluate text similarity using lexical fingerprinting, token overlap, and highlighted passage inspection. Keeping execution local ensures student submissions stay private while instructors review every flagged match transparently.
+

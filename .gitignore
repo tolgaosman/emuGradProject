@@ -33,3 +33,7 @@ Thumbs.db
 
 # Archives (submission bundles are build output, not source)
 *.zip
+
+# Playwright artefacts
+frontend/test-results/
+frontend/playwright-report/

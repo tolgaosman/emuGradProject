@@ -95,6 +95,8 @@ export async function getReport(scanId: string): Promise<CheckResponse> {
     pairs: report.pairs,
     similarity_indices: report.similarity_indices,
     source_breakdowns: report.source_breakdowns,
+    web_search: report.web_search,
+    document_text: report.document_text,
     errors: [],
   }
 }
@@ -251,6 +253,65 @@ export function runCheck(opts: CheckOptions): RunningCheck {
         reject(new ApiError(body))
       } else {
         reject(new Error(`Scan failed (HTTP ${xhr.status}).`))
+      }
+    }
+
+    xhr.onabort = () => reject(new AbortedError())
+    xhr.onerror = () => reject(new NetworkError())
+    xhr.send(form)
+  })
+
+  return { promise, abort: () => xhr.abort() }
+}
+
+export interface WebCheckOptions {
+  file: File
+  consent: true
+  threshold: number
+  minMatchWords?: number
+  maxQueries?: number
+  excludedTerms?: readonly string[]
+  useDefaultExclusions?: boolean
+  onProgress?: (fraction: number) => void
+}
+
+/** Upload one text document to `/api/check-web` after explicit user consent. */
+export function runWebCheck(opts: WebCheckOptions): RunningCheck {
+  const form = new FormData()
+  form.append('consent', opts.consent ? 'true' : 'false')
+  form.append('threshold', String(opts.threshold))
+  if (opts.minMatchWords !== undefined) form.append('min_match_words', String(opts.minMatchWords))
+  if (opts.maxQueries !== undefined) form.append('max_queries', String(opts.maxQueries))
+  if (opts.excludedTerms && opts.excludedTerms.length > 0) {
+    form.append('excluded_terms', opts.excludedTerms.join(','))
+  }
+  if (opts.useDefaultExclusions !== undefined) {
+    form.append('use_default_exclusions', String(opts.useDefaultExclusions))
+  }
+  form.append('files', opts.file, opts.file.name)
+
+  const xhr = new XMLHttpRequest()
+  const promise = new Promise<CheckResponse>((resolve, reject) => {
+    xhr.open('POST', `${API_BASE}/api/check-web`)
+
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable && opts.onProgress) opts.onProgress(e.loaded / e.total)
+    }
+
+    xhr.onload = () => {
+      let body: unknown
+      try {
+        body = JSON.parse(xhr.responseText)
+      } catch {
+        reject(new Error(`The server answered with an unexpected response (HTTP ${xhr.status}).`))
+        return
+      }
+      if (xhr.status >= 200 && xhr.status < 300) {
+        resolve(body as CheckResponse)
+      } else if (isErrorBody(body)) {
+        reject(new ApiError(body))
+      } else {
+        reject(new Error(`Web scan failed (HTTP ${xhr.status}).`))
       }
     }
 

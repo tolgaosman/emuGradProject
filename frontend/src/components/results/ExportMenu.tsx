@@ -15,9 +15,11 @@ const ITEMS: readonly { kind: ExportKind; label: string; detail: string }[] = [
 interface ExportMenuProps {
   onExport: (kind: ExportKind) => void
   busy: ExportKind | null
+  kinds?: readonly ExportKind[]
 }
 
-export function ExportMenu({ onExport, busy }: ExportMenuProps) {
+export function ExportMenu({ onExport, busy, kinds }: ExportMenuProps) {
+  const visibleItems = kinds ? ITEMS.filter((item) => kinds.includes(item.kind)) : ITEMS
   const [open, setOpen] = useState(false)
   const rootRef = useRef<HTMLDivElement>(null)
   const buttonRef = useRef<HTMLButtonElement>(null)
@@ -82,7 +84,7 @@ export function ExportMenu({ onExport, busy }: ExportMenuProps) {
             exit={{ opacity: 0, y: -4, scale: 0.98, transition: { duration: 0.12 } }}
             transition={{ duration: 0.18, ease: EASE_OUT }}
           >
-            {ITEMS.map((item, i) => (
+            {visibleItems.map((item, i) => (
               <button
                 key={item.kind}
                 ref={(el) => {

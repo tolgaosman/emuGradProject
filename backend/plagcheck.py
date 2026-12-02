@@ -12,6 +12,7 @@ from src.audit import AuditLogger
 from src.engine import ALGORITHMS_BY_MODE, ScanEngine
 from src.language import MODES, language_for_extension
 from src.loader import MAX_FILES, FileLoader
+from src.models import ASTModel, CosineModel, JaccardModel, WinnowingModel
 from src.preprocessor import Preprocessor
 from src.reporter import ReportGenerator
 from src.repository import ScanRepository
@@ -108,7 +109,10 @@ def main():
         "--algorithm",
         choices=sorted(_ALGORITHM_TO_MODE),
         default=None,
-        help="Force a single algorithm (and, unless --mode is given, its mode)",
+        help=(
+            "Force a single algorithm, or pass 'all' to score by coverage and "
+            "print every applicable algorithm's individual score per pair"
+        ),
     )
     parser.add_argument(
         "--threshold",
@@ -265,6 +269,26 @@ def main():
             f"  {p['file_a']} <-> {p['file_b']}  ({p['matched_kgrams']} matched 5-grams)"
             f" : {p['score']:.4f}"
         )
+
+    if args.algorithm == "all" and pairs:
+        print("\nPer-algorithm breakdown (--algorithm all):")
+        cosine_m, winnow_m, jaccard_m, ast_m = (
+            CosineModel(),
+            WinnowingModel(),
+            JaccardModel(),
+            ASTModel(),
+        )
+        for p in pairs:
+            da, db = file_data[p["file_a"]], file_data[p["file_b"]]
+            parts = [
+                f"coverage={p['score']:.4f}",
+                f"cosine={cosine_m.compute(da['tokens'], db['tokens']):.4f}",
+                f"winnowing={winnow_m.compute(da['tokens'], db['tokens']):.4f}",
+                f"jaccard={jaccard_m.compute(da['tokens'], db['tokens']):.4f}",
+            ]
+            if da["language"] == "python" and db["language"] == "python":
+                parts.append(f"ast={ast_m.compute([da['raw']], [db['raw']]):.4f}")
+            print(f"  {p['file_a']} <-> {p['file_b']} : " + " | ".join(parts))
 
     say(f"\nArtifacts generated in '{args.output}':")
     for key in ("csv", "html", "heatmap"):

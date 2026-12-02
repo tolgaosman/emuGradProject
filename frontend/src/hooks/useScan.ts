@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { AbortedError, NetworkError, getReport, runCheck, runSampleCheck } from '../api/client'
-import type { CheckOptions, RunningCheck, SampleCheckOptions } from '../api/client'
+import { AbortedError, NetworkError, getReport, runCheck, runSampleCheck, runWebCheck } from '../api/client'
+import type { CheckOptions, RunningCheck, SampleCheckOptions, WebCheckOptions } from '../api/client'
 import type { CheckResponse, FileError } from '../api/types'
 import { ApiError } from '../api/types'
 import type { Workspace } from '../lib/deriveResults'
@@ -22,6 +22,7 @@ export type ScanState =
   | { status: 'error'; message: string; code?: string; fileErrors?: FileError[]; meta: ScanMeta }
 
 export type StartOptions = Omit<CheckOptions, 'onProgress'>
+export type StartWebOptions = Omit<WebCheckOptions, 'onProgress'>
 
 function toErrorState(err: unknown, meta: ScanMeta): ScanState {
   if (err instanceof ApiError) {
@@ -90,19 +91,57 @@ export function useScan() {
     [supersede],
   )
 
+  const startWeb = useCallback(
+    (options: StartWebOptions) => {
+      const mine = supersede()
+      const scanMeta: ScanMeta = { layout: 'web', source: 'scan' }
+      setState({ status: 'uploading', progress: 0, meta: scanMeta })
+
+      const running = runWebCheck({
+        ...options,
+        onProgress: (fraction) => {
+          if (mine !== generation.current) return
+          setState(
+            fraction >= 1
+              ? { status: 'processing', meta: scanMeta }
+              : { status: 'uploading', progress: fraction, meta: scanMeta },
+          )
+        },
+      })
+      inFlight.current = running
+
+      running.promise
+        .then((result) => {
+          if (mine !== generation.current) return
+          inFlight.current = null
+          setState({ status: 'ready', result, meta: scanMeta })
+        })
+        .catch((err: unknown) => {
+          if (mine !== generation.current || err instanceof AbortedError) return
+          inFlight.current = null
+          setState(toErrorState(err, scanMeta))
+        })
+    },
+    [supersede],
+  )
+
   const open = useCallback(
     (scanId: string, onLoaded?: (result: CheckResponse) => void) => {
       const mine = supersede()
-      const meta: ScanMeta = { layout: 'batch', source: 'history' }
-      setState({ status: 'loading', meta })
+      const loadingMeta: ScanMeta = { layout: 'batch', source: 'history' }
+      setState({ status: 'loading', meta: loadingMeta })
       getReport(scanId)
         .then((result) => {
           if (mine !== generation.current) return
+          const meta: ScanMeta = {
+            layout: result.mode === 'web_search' ? 'web' : 'batch',
+            source: 'history',
+          }
           setState({ status: 'ready', result, meta })
           onLoaded?.(result)
         })
         .catch((err: unknown) => {
-          if (mine === generation.current) setState(toErrorState(err, meta))
+          if (mine === generation.current) setState(toErrorState(err, loadingMeta))
         })
     },
     [supersede],
@@ -134,5 +173,5 @@ export function useScan() {
   // Don't leave an upload running after the component goes away.
   useEffect(() => () => inFlight.current?.abort(), [])
 
-  return { state, start, startSample, open, reset }
+  return { state, start, startWeb, startSample, open, reset }
 }

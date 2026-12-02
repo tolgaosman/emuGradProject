@@ -1,5 +1,7 @@
 import { useRef, useState } from 'react'
 import type { CSSProperties, KeyboardEvent } from 'react'
+import { pairKey } from '../../lib/deriveResults'
+import type { ResultRow } from '../../lib/deriveResults'
 import { formatPercent } from '../../lib/format'
 import { isFlagged } from '../../lib/risk'
 import { RiskPill } from './RiskPill'
@@ -7,6 +9,7 @@ import { RiskPill } from './RiskPill'
 interface HeatmapGridProps {
   names: string[]
   scores: number[][]
+  rows: readonly ResultRow[]
   threshold: number
   reference?: string
   onSelect: (fileA: string, fileB: string) => void
@@ -14,7 +17,7 @@ interface HeatmapGridProps {
 
 const STRONG_INTENSITY = 0.55
 
-export function HeatmapGrid({ names, scores, threshold, reference, onSelect }: HeatmapGridProps) {
+export function HeatmapGrid({ names, scores, rows, threshold, reference, onSelect }: HeatmapGridProps) {
   const [active, setActive] = useState<{ row: number; col: number } | null>(null)
   const gridRef = useRef<HTMLDivElement>(null)
 
@@ -52,6 +55,8 @@ export function HeatmapGrid({ names, scores, threshold, reference, onSelect }: H
   }
 
   const activeScore = active ? (scores[active.row]?.[active.col] ?? 0) : null
+  const activeKey = active ? pairKey(names[active.row], names[active.col]) : null
+  const activeIdentical = rows.find((row) => row.id === activeKey)?.identical
 
   return (
     <div className="heatmap-wrap">
@@ -72,7 +77,7 @@ export function HeatmapGrid({ names, scores, threshold, reference, onSelect }: H
               <span aria-hidden="true">↔</span>
               <span className="truncate">{names[active.col]}</span>
               <strong className="num">{formatPercent(activeScore)}</strong>
-              <RiskPill score={activeScore} />
+              <RiskPill score={activeScore} identical={activeIdentical} />
             </>
           )}
         </div>

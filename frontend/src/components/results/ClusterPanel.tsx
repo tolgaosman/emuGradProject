@@ -33,7 +33,7 @@ export function ClusterPanel({ clusters, onOpenPair }: ClusterPanelProps) {
                   </span>
                 </div>
                 <div className="cluster-actions">
-                  <RiskPill score={cluster.maxScore} />
+                  <RiskPill score={cluster.maxScore} identical={topPair?.identical} />
                   {topPair && (
                     <button
                       type="button"

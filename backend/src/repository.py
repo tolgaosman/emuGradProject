@@ -23,6 +23,8 @@ from . import db
 from .engine import ScanResult
 from .language import MODES
 
+PERSISTED_MODES = MODES | {"web_search"}
+
 _SYSTEM_USER_EMAIL = "system@plagcheck.local"
 _JSON_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "output", "scans"))
 _TEXTS_SUFFIX = "_texts.json"
@@ -225,21 +227,25 @@ class ScanRepository:
         source_breakdowns: dict | None = None,
         excluded_terms: list[str] | None = None,
         use_default_exclusions: bool = True,
+        web_search: dict | None = None,
     ) -> None:
         """Persist raw text + language per file, for the pair-comparison view.
 
         `texts` is `{name: {"raw": str, "language": str}}`. The scan's
-        `min_match_words`, `source_breakdowns`, and exclusion settings ride
-        along so the pair view and reopened reports match how the scan ran.
+        `min_match_words`, `source_breakdowns`, exclusion settings, and
+        optional `web_search` report ride along so reopened reports match how
+        the scan ran.
         """
         os.makedirs(self.json_dir, exist_ok=True)
-        payload = {
+        payload: dict = {
             "min_match_words": min_match_words,
             "files": texts,
             "source_breakdowns": source_breakdowns or {},
             "excluded_terms": list(excluded_terms or []),
             "use_default_exclusions": use_default_exclusions,
         }
+        if web_search is not None:
+            payload["web_search"] = web_search
         with open(self._texts_path(scan_uuid), "w", encoding="utf-8") as f:
             json.dump(payload, f)
 
@@ -379,12 +385,15 @@ class ScanRepository:
                 "SELECT r.scan_uuid::text, r.scan_timestamp, r.threshold, "
                 "(SELECT array_agg(f.file_name ORDER BY f.file_id) FROM scan_file f "
                 " WHERE f.scan_id = r.scan_id), "
-                "(SELECT MAX(p.similarity_score) FROM scan_pair p WHERE p.scan_id = r.scan_id), "
+                "COALESCE("
+                "  (SELECT MAX(p.similarity_score) FROM scan_pair p WHERE p.scan_id = r.scan_id),"
+                "  (SELECT MAX(f.similarity_index) FROM scan_file f WHERE f.scan_id = r.scan_id)"
+                "), "
                 "(SELECT COUNT(*) FROM scan_pair p WHERE p.scan_id = r.scan_id AND p.flagged), "
                 "(SELECT a.algorithm_name FROM scan_algorithm a WHERE a.scan_id = r.scan_id "
                 " AND a.algorithm_name = ANY(%s) LIMIT 1) "
                 "FROM scan_request r ORDER BY r.scan_timestamp DESC LIMIT %s",
-                (sorted(MODES), limit),
+                (sorted(PERSISTED_MODES), limit),
             )
             rows = cur.fetchall()
         return [
@@ -416,7 +425,7 @@ class ScanRepository:
                 "SELECT algorithm_name FROM scan_algorithm WHERE scan_id = %s", (scan_id,)
             )
             algo_names = [row[0] for row in cur.fetchall()]
-            modes_present = [a for a in algo_names if a in MODES]
+            modes_present = [a for a in algo_names if a in PERSISTED_MODES]
             if modes_present:
                 algorithm = modes_present[0]
             elif algo_names:
@@ -520,12 +529,22 @@ class ScanRepository:
 def _summarize(record: dict) -> dict:
     """Condense a full scan record into a history-list entry."""
     pairs = record.get("pairs", [])
+    files = record.get("files", [])
+    mode = record.get("mode") or record.get("algorithm")
+    max_score = max((p["score"] for p in pairs), default=None)
+    if max_score is None and mode == "web_search":
+        indices = [f["similarity_index"] for f in files if f.get("similarity_index") is not None]
+        max_score = max(indices, default=0.0)
+    flagged_count = sum(1 for p in pairs if p.get("flagged"))
+    if mode == "web_search" and max_score is not None:
+        thr = float(record.get("threshold") or 0.70)
+        flagged_count = 1 if max_score >= thr else 0
     return {
         "scan_uuid": record["scan_uuid"],
         "timestamp": record.get("timestamp"),
-        "mode": record.get("mode") or record.get("algorithm"),
+        "mode": mode,
         "threshold": record.get("threshold"),
-        "file_names": [f["file_name"] for f in record.get("files", [])],
-        "max_score": max((p["score"] for p in pairs), default=None),
-        "flagged_count": sum(1 for p in pairs if p.get("flagged")),
+        "file_names": [f["file_name"] for f in files],
+        "max_score": max_score,
+        "flagged_count": flagged_count,
     }

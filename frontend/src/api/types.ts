@@ -1,4 +1,5 @@
 export type Mode = 'code_similarity' | 'text_similarity'
+export type PersistedMode = Mode | 'web_search'
 export type Language = 'text' | 'python' | 'java' | 'c' | 'cpp'
 export type Algorithm = 'auto' | 'cosine' | 'winnowing' | 'jaccard' | 'ast'
 
@@ -16,6 +17,9 @@ export interface StatusResponse {
   uptime_s?: number
   offline?: boolean
   storage?: StorageBackend
+  web_search_available?: boolean
+  web_search_disabled_reason?: 'auth_required' | 'missing_api_key' | null
+  web_max_queries?: number
 }
 
 export interface SimilarityPair {
@@ -25,6 +29,37 @@ export interface SimilarityPair {
   flagged: boolean
   /** Distinct shared 5-grams (report FR-10). Absent on scans stored in PostgreSQL. */
   matched_kgrams?: number
+  identical?: boolean
+}
+
+export interface WebSource {
+  number: number
+  title: string
+  url: string
+  snippet: string
+  coverage: number
+  spans: [number, number][]
+}
+
+export interface WebPassage {
+  id: number
+  start: number
+  end: number
+  source_numbers: number[]
+}
+
+export interface WebSearchData {
+  overall_similarity: number
+  queries_used: number
+  queries_completed?: number
+  candidate_sentences_total: number
+  sampled_char_ratio: number
+  max_queries: number
+  partial?: boolean
+  partial_reason?: string | null
+  partial_message?: string | null
+  sources: WebSource[]
+  passages: WebPassage[]
 }
 
 export interface ScanMatrix {
@@ -62,7 +97,7 @@ export interface ScanSummary {
 
 export interface CheckResponse {
   scan_id: string
-  mode: Mode
+  mode: PersistedMode
   algorithm: Algorithm
   threshold: number
   min_match_words: number
@@ -74,6 +109,8 @@ export interface CheckResponse {
   summary?: ScanSummary
   files?: ScanFileInfo[]
   duration_s?: number
+  web_search?: WebSearchData | null
+  document_text?: string
 }
 
 export interface ApiErrorBody {
@@ -108,8 +145,8 @@ export interface ScanFileMeta {
 export interface ReportResponse {
   scan_uuid: string
   scan_id: string
-  algorithm: Mode
-  mode: Mode
+  algorithm: PersistedMode
+  mode: PersistedMode
   algorithm_override: Algorithm
   threshold: number
   min_match_words: number
@@ -121,12 +158,14 @@ export interface ReportResponse {
   similarity_indices: Record<string, number>
   source_breakdowns: Record<string, SourceContribution[]>
   comparison_available: boolean
+  web_search?: WebSearchData | null
+  document_text?: string
 }
 
 export interface ScanHistoryEntry {
   scan_uuid: string
   timestamp: string
-  mode: Mode
+  mode: PersistedMode
   threshold: number
   file_names: string[]
   max_score: number | null

@@ -2,8 +2,9 @@ import type { CheckResponse } from '../api/types'
 import { isFlagged } from './risk'
 
 /** How a scan's results are laid out: one reference checked against the
- * rest, or every document against every other (a class batch). */
-export type Workspace = 'one-to-many' | 'batch'
+ * rest, every document against every other (a class batch), or one text
+ * document searched against the web (Tavily). */
+export type Workspace = 'one-to-many' | 'batch' | 'web'
 
 export interface ResultRow {
   id: string
@@ -12,6 +13,7 @@ export interface ResultRow {
   score: number
   flagged: boolean
   matchedKgrams?: number
+  identical?: boolean
 }
 
 export interface HistogramBin {
@@ -145,15 +147,18 @@ export function deriveResults(
   }
 
   const kgrams = new Map(result.pairs.map((p) => [pairKey(p.file_a, p.file_b), p.matched_kgrams]))
+  const identicals = new Map(result.pairs.map((p) => [pairKey(p.file_a, p.file_b), p.identical]))
   const row = (i: number, j: number): ResultRow => {
     const score = scores[i]?.[j] ?? 0
+    const key = pairKey(names[i], names[j])
     return {
-      id: pairKey(names[i], names[j]),
+      id: key,
       fileA: names[i],
       fileB: names[j],
       score,
       flagged: isFlagged(score, threshold),
-      matchedKgrams: kgrams.get(pairKey(names[i], names[j])),
+      matchedKgrams: kgrams.get(key),
+      identical: identicals.get(key),
     }
   }
 

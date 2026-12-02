@@ -5,11 +5,22 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 backend is a secure, local-execution plagiarism and file-similarity detection
 system built for the CMSE 405 graduation project. It ships as a Python CLI
 (`backend/plagcheck.py`), a Flask REST API (`backend/app.py`), and a React
-web UI (`frontend/`). **It is intentionally offline-only** — file-vs-file similarity
-comparison, nothing more. There is no AI-generation detection and no internet/
-external-API comparison anywhere in the system; both were built and then
-deliberately removed to keep the project aligned with its local-execution
-premise. Don't reintroduce either without being explicitly asked.
+web UI (`frontend/`). **Local modes (`One vs many`, `Batch`, CLI, `/api/check`)
+are strictly offline-only** — file-vs-file similarity comparison with zero
+outbound network calls and no AI-generation detection.
+
+**Bounded Web Search exception (`Web Search` mode, `/api/check-web`):**
+Only when the user explicitly selects the **Web Search** workspace (Text mode
+only, `.txt`/`.pdf`/`.docx`), `TAVILY_API_KEY` is configured in `backend/.env`,
+and the user gives explicit per-scan confirmation (`consent=true`, enforced on
+both client and server), `backend/src/web_search.py` sends up to 20 distinctive
+sentences (`WEB_SEARCH_MAX_QUERIES`, default 20) to Tavily's official REST API
+(`POST https://api.tavily.com/search`, `include_raw_content: true`). The server
+never fetches arbitrary third-party URLs; it matches only the text returned by
+Tavily using `reporter.matched_spans` + `min_match_words`. Without
+`TAVILY_API_KEY`, Web Search appears disabled and all local modes keep working
+normally. Do not add AI-generation detection or widen network access beyond
+`backend/src/web_search.py`.
 
 ## Commands
 
@@ -39,7 +50,7 @@ CLI and API (run from inside `backend/`, where `from src.…` imports resolve):
 cd backend
 venv/Scripts/python.exe plagcheck.py --files samples/sample_a.txt samples/sample_b.txt \
     --mode text_similarity --threshold 0.5 --output output
-venv/Scripts/python.exe app.py        # Flask, port from APP_PORT (default 5000)
+venv/Scripts/python.exe app.py        # Flask, port from APP_PORT (default 5001)
 ```
 
 Local config: copy `backend/.env.example` to `backend/.env` (untracked and
@@ -50,9 +61,9 @@ and loaded from there — never downloaded. `src/preprocessor.py` falls back to
 an offline tokenizer if that directory is ever missing; it must never call
 `nltk.download()`.
 
-Frontend (from `frontend/`; Vite dev-proxies `/api` → `localhost:${APP_PORT:-5000}`,
+Frontend (from `frontend/`; Vite dev-proxies `/api` → `http://127.0.0.1:${APP_PORT:-5001}`,
 so run the Flask app alongside it — set `APP_PORT` before starting either if
-5000 is taken, e.g. reserved by Windows):
+5001 is taken):
 
 ```bash
 cd frontend
@@ -62,11 +73,12 @@ npm run lint     # oxlint
 npx tsc -b       # typecheck only (tsconfig.app.json has `strict: true`)
 ```
 
-Deployment: the API is served by `gunicorn --chdir backend app:app` (see
-`backend/Procfile`, `backend/render.yaml`; `CORS_ORIGIN` is set for the
-GitHub Pages frontend). The repo-root `package.json` has convenience scripts
-(`npm run dev|api|build|lint`); `npm run build` builds the frontend and copies
-`frontend/dist` into the repo root for GitHub Pages (`.nojekyll`).
+Deployment: single-container multi-stage `Dockerfile` at the repo root (builds
+`frontend/dist` with Node 22, serves both the SPA and Flask API via `gunicorn`
+on `PORT=4002` for Coolify). Set `APP_PASSWORD` (and optional `APP_USERNAME`) in
+the server environment to protect public deployments with HTTP Basic Auth
+(`/api/status` stays open for healthchecks); leave unset for local development.
+The repo-root `package.json` has convenience scripts (`npm run dev|api|build|lint|test:e2e`).
 
 ## Architectural ground truth
 
@@ -235,11 +247,15 @@ are self-hosted via `@fontsource-variable/*`, not a Google Fonts link, to
 keep the UI itself offline.
 
 Layout is a sticky `Header` (brand, Text/Code mode switch, status pill,
-history, theme toggle) plus `WorkspaceTabs` (**One vs many** — a reference
-file checked against candidates — or **Batch · class** — every submission
-against every other) above a two-column body: a sticky `sidebar`
-(`ScanSettings`/`DropZone` on the left) and a `canvas` results column on the
-right.
+history, theme toggle) above a two-column body: a sticky `sidebar` whose top
+`Segmented` control (`id="workspace-mode"`) switches between **One vs many**
+(reference file checked against candidates), **Batch** (every submission
+against every other), and **Web Search** (single text document queried via
+Tavily after per-scan consent), followed by `DropZone` + `ScanSettings`, and a
+`canvas` results column on the right. `ComparisonInspector` includes
+`AlgorithmStrip` for switching per-model highlight views; `WebSearchResults`
+reuses `DocumentPane` with multi-source numbered badges (`[1]`, `[1, 2]`) and
+bidirectional source↔passage scrolling.
 
 - `src/api/client.ts` + `src/api/types.ts` — the only place that talks HTTP.
   `runCheck` uses `XMLHttpRequest` rather than `fetch` specifically to get
@@ -296,11 +312,11 @@ database or the repo's `output/`.
 - Reuse `FileLoader`, `Preprocessor`, `ScanEngine`, `ComparisonMatrix`,
   `ReportGenerator`, `AuditLogger`, `ScanRepository`, `src/db.py`'s
   `connect()` — do not duplicate their logic elsewhere.
-- No outbound network calls anywhere in `backend/` — this was tried once
-  (an internet-source-comparison feature via a paid search API) and reverted
-  because it broke the local-execution premise the project is built on. Any
-  future request to add AI-generation detection or external API calls should
-  be flagged back to the user before starting, not built silently.
+- Keep outbound network calls strictly isolated inside `backend/src/web_search.py`
+  (Tavily Search API only, gated by `TAVILY_API_KEY` and explicit per-scan
+  `consent=true`). Local modes (`One vs many`, `Batch`, CLI, `/api/check`) must
+  never make outbound network calls, and AI-generation detection remains out of
+  scope.
 
 ## Design law (mirrored in `.cursorrules`)
 

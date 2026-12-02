@@ -326,6 +326,25 @@ class ReportGenerator:
             created_at=created_at,
         )
 
+    def web_pdf_bytes(
+        self,
+        file_name: str,
+        doc_text: str,
+        web_search: dict,
+        threshold: float = 0.70,
+        created_at: str | None = None,
+    ) -> bytes:
+        """Render a Web Search similarity report as PDF bytes."""
+        from .pdf_report import build_web_pdf_bytes
+
+        return build_web_pdf_bytes(
+            file_name=file_name,
+            doc_text=doc_text,
+            web_search=web_search,
+            threshold=threshold,
+            created_at=created_at,
+        )
+
 
 # --------------------------------------------------------------------------
 # Matched-span detection: reuses the preprocessor's stemmer/stopword set so
@@ -480,6 +499,12 @@ def _structural_spans(
     )
 
 
+def is_identical_text(text_a: str, text_b: str) -> bool:
+    """Return True when two non-empty texts match after whitespace normalization."""
+    norm_a = " ".join(text_a.split())
+    return bool(norm_a) and norm_a == " ".join(text_b.split())
+
+
 def matched_spans(
     text_a: str,
     text_b: str,
@@ -493,8 +518,11 @@ def matched_spans(
     Literal shared k-grams always count. For code pairs in Python or
     C/C++/Java, structurally identical functions/classes count too (see
     `_structural_spans`) — otherwise a rename-only copy would show no
-    evidence at all.
+    evidence at all. Whitespace-identical non-empty documents match in full.
     """
+    if is_identical_text(text_a, text_b):
+        return [(0, len(text_a))], [(0, len(text_b))]
+
     tokens_a = _spanned_tokens(text_a, language_a, preprocessor)
     tokens_b = _spanned_tokens(text_b, language_b, preprocessor)
 
@@ -539,6 +567,16 @@ def paired_spans(
     clicking a match in Document A scrolls Document B to the corresponding
     passage.
     """
+    if is_identical_text(text_a, text_b):
+        return [
+            {
+                "id": 0,
+                "span_a": [0, len(text_a)],
+                "span_b": [0, len(text_b)],
+                "kind": "literal",
+            }
+        ]
+
     tokens_a = _spanned_tokens(text_a, language_a, preprocessor)
     tokens_b = _spanned_tokens(text_b, language_b, preprocessor)
 
@@ -841,9 +879,10 @@ def _render_pairs(
             data_a["raw"], data_b["raw"], data_a["language"], data_b["language"], preprocessor
         )
         # Same filter the scan scored with, so the highlighting can't show
-        # matches the score deliberately excluded.
-        spans_a = filter_by_word_count(data_a["raw"], spans_a, min_match_words)
-        spans_b = filter_by_word_count(data_b["raw"], spans_b, min_match_words)
+        # matches the score deliberately excluded (identical files always match in full).
+        if not is_identical_text(data_a["raw"], data_b["raw"]):
+            spans_a = filter_by_word_count(data_a["raw"], spans_a, min_match_words)
+            spans_b = filter_by_word_count(data_b["raw"], spans_b, min_match_words)
         cards.append(
             _PAIR_TEMPLATE.format(
                 name_a=html.escape(name_a),

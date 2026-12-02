@@ -1,0 +1,595 @@
+"""web_search.py — Isolated Tavily-backed Web Search similarity module.
+
+Deliberate, bounded exception to the offline-only rule (see CLAUDE.md):
+only invoked from `POST /api/check-web` after explicit per-scan user consent
+and only ever contacts `https://api.tavily.com/search`. Arbitrary URLs
+returned by Tavily are never fetched from this server.
+"""
+from __future__ import annotations
+
+import http.client
+import json
+import os
+import re
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+from .reporter import _merge_spans, is_identical_text, matched_spans
+from .similarity_index import (
+    DEFAULT_MIN_MATCH_WORDS,
+    _coverage_ratio,
+    filter_by_word_count,
+)
+
+TAVILY_SEARCH_URL = "https://api.tavily.com/search"
+DEFAULT_MAX_QUERIES = 20
+MIN_MAX_QUERIES = 1
+MAX_MAX_QUERIES = 30
+DEFAULT_TIMEOUT_S = 15.0
+#: Total wall-clock budget for one web scan — strictly below gunicorn's 120 s timeout.
+DEFAULT_TOTAL_BUDGET_S = 90.0
+#: Bounded concurrency for Tavily queries to stay well within rate limits.
+MAX_CONCURRENCY = 4
+#: Hard caps against huge scraped pages or excessive distinct sources.
+MAX_WEB_SOURCES = 40
+MAX_SOURCE_TEXT_CHARS = 50_000
+
+_MAX_QUERY_WORDS = 28
+_MAX_QUERY_CHARS = 260
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n+")
+_WORD_RE = re.compile(r"\w+")
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+class WebSearchError(Exception):
+    """Structured error mapped to the `{error, code}` API envelope."""
+
+    def __init__(self, message: str, code: str, status: int = 502):
+        """Initialize with client-facing message, machine error code, and HTTP status."""
+        super().__init__(message)
+        self.message = message
+        self.code = code
+        self.status = status
+
+
+def is_public_deploy() -> bool:
+    """Return True when running in a public container deployment (e.g. Coolify)."""
+    return os.environ.get("PLAGCHECK_PUBLIC_DEPLOY", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+
+
+def is_web_search_blocked_by_missing_auth() -> bool:
+    """Require `APP_PASSWORD` before enabling Web Search on public deployments."""
+    return is_public_deploy() and not os.environ.get("APP_PASSWORD", "").strip()
+
+
+def is_web_search_configured() -> bool:
+    """Return True when `TAVILY_API_KEY` is present and public auth rules are met."""
+    if is_web_search_blocked_by_missing_auth():
+        return False
+    return bool(os.environ.get("TAVILY_API_KEY", "").strip())
+
+
+def web_search_unavailable_reason() -> str | None:
+    """Machine-readable reason why Web Search is disabled, or None if enabled."""
+    if is_web_search_blocked_by_missing_auth():
+        return "auth_required"
+    if not os.environ.get("TAVILY_API_KEY", "").strip():
+        return "missing_api_key"
+    return None
+
+
+def default_max_queries() -> int:
+    """Read `WEB_SEARCH_MAX_QUERIES` from the environment, clamped to [1, 30]."""
+    raw = os.environ.get("WEB_SEARCH_MAX_QUERIES", str(DEFAULT_MAX_QUERIES))
+    try:
+        val = int(raw)
+    except ValueError:
+        return DEFAULT_MAX_QUERIES
+    return max(MIN_MAX_QUERIES, min(MAX_MAX_QUERIES, val))
+
+
+def default_total_budget_s() -> float:
+    """Read `WEB_SEARCH_BUDGET_S`, clamped to [5, 105] seconds (< gunicorn 120 s)."""
+    raw = os.environ.get("WEB_SEARCH_BUDGET_S", str(DEFAULT_TOTAL_BUDGET_S))
+    try:
+        val = float(raw)
+    except ValueError:
+        return DEFAULT_TOTAL_BUDGET_S
+    return max(5.0, min(105.0, val))
+
+
+def sanitize_http_url(url: str | None) -> str | None:
+    """Accept only clean `http://` or `https://` URLs with a non-empty host."""
+    if not url or not isinstance(url, str):
+        return None
+    cleaned = _CONTROL_CHARS_RE.sub("", url).strip()
+    if not cleaned:
+        return None
+    try:
+        parsed = urllib.parse.urlparse(cleaned)
+    except ValueError:
+        return None
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+        return None
+    return cleaned
+
+
+def canonical_url_key(url: str) -> str:
+    """Normalize a sanitized URL for deduplication (case, fragment, trailing slash)."""
+    parsed = urllib.parse.urlparse(url)
+    scheme = parsed.scheme.lower()
+    netloc = parsed.netloc.lower()
+    path = parsed.path.rstrip("/") or "/"
+    query = parsed.query
+    return urllib.parse.urlunparse((scheme, netloc, path, "", query, ""))
+
+
+def _clean_text(value: str | None, limit: int = 0) -> str:
+    if not value or not isinstance(value, str):
+        return ""
+    cleaned = _CONTROL_CHARS_RE.sub(" ", value).strip()
+    if limit > 0 and len(cleaned) > limit:
+        return cleaned[: limit - 1].rstrip() + "…"
+    return cleaned
+
+
+def _trim_query(sentence: str) -> str:
+    words = sentence.split()
+    if len(words) > _MAX_QUERY_WORDS:
+        words = words[:_MAX_QUERY_WORDS]
+    trimmed = " ".join(words).strip()
+    if len(trimmed) > _MAX_QUERY_CHARS:
+        trimmed = trimmed[:_MAX_QUERY_CHARS].rsplit(" ", 1)[0].strip()
+    return trimmed
+
+
+def select_distinctive_queries(
+    text: str,
+    preprocessor,
+    max_queries: int = DEFAULT_MAX_QUERIES,
+    min_match_words: int = DEFAULT_MIN_MATCH_WORDS,
+) -> tuple[list[str], int, float]:
+    """Select up to `max_queries` distinctive sentences spread across `text`.
+
+    Returns `(queries, candidate_sentences_total, sampled_char_ratio)`.
+    """
+    budget = max(MIN_MAX_QUERIES, min(MAX_MAX_QUERIES, int(max_queries)))
+    min_words = max(6, min(min_match_words, 12)) if min_match_words > 0 else 6
+
+    raw_sentences = [s.strip() for s in _SENTENCE_SPLIT_RE.split(text) if s.strip()]
+    candidates: list[tuple[int, float, str]] = []
+    seen_norm: set[str] = set()
+
+    for idx, sent in enumerate(raw_sentences):
+        words = _WORD_RE.findall(sent)
+        if len(words) < min_words:
+            continue
+        query = _trim_query(sent)
+        norm = " ".join(query.lower().split())
+        if not norm or norm in seen_norm:
+            continue
+        seen_norm.add(norm)
+
+        tokens, _ = preprocessor.process(query, language="text")
+        if not tokens:
+            continue
+        unique_tokens = set(tokens)
+        avg_len = sum(len(t) for t in unique_tokens) / len(unique_tokens)
+        distinctiveness = len(unique_tokens) * (1.0 + avg_len / 10.0)
+        candidates.append((idx, distinctiveness, query))
+
+    if not candidates:
+        fallback = _trim_query(" ".join(text.split()))
+        if not fallback:
+            return [], 0, 0.0
+        ratio = min(1.0, len(fallback) / max(1, len(text.strip())))
+        return [fallback], 1, ratio
+
+    total = len(candidates)
+    if total <= budget:
+        selected = [c[2] for c in candidates]
+    else:
+        selected_pairs: list[tuple[int, str]] = []
+        bucket_size = total / budget
+        for b in range(budget):
+            lo = int(b * bucket_size)
+            hi = max(lo + 1, int((b + 1) * bucket_size))
+            bucket = candidates[lo:hi]
+            best = max(bucket, key=lambda item: item[1])
+            selected_pairs.append((best[0], best[2]))
+        selected_pairs.sort(key=lambda item: item[0])
+        selected = [q for _, q in selected_pairs]
+
+    doc_len = max(1, len(text.strip()))
+    sampled_chars = sum(len(q) for q in selected)
+    return selected, total, min(1.0, sampled_chars / doc_len)
+
+
+def query_tavily(
+    query: str,
+    api_key: str,
+    *,
+    max_results: int = 5,
+    timeout_s: float = DEFAULT_TIMEOUT_S,
+) -> list[dict]:
+    """Call `POST https://api.tavily.com/search` with `include_raw_content: true`.
+
+    Never fetches arbitrary third-party URLs; only reads text returned by Tavily.
+    """
+    payload = json.dumps(
+        {
+            "query": query,
+            "search_depth": "basic",
+            "include_raw_content": True,
+            "max_results": max_results,
+        }
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        TAVILY_SEARCH_URL,
+        data=payload,
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_key}",
+            "User-Agent": "PlagCheck/1.0",
+        },
+        method="POST",
+    )
+
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            body = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except urllib.error.HTTPError as exc:
+        code = exc.code
+        if code in (401, 403):
+            raise WebSearchError(
+                "Web search API key was rejected by Tavily.",
+                "web_search_auth_error",
+                502,
+            ) from None
+        if code in (429, 432, 433):
+            raise WebSearchError(
+                "Web search API rate limit or quota exceeded. Please try again later.",
+                "web_search_quota_exceeded",
+                429,
+            ) from None
+        raise WebSearchError(
+            f"The web search service returned HTTP {code}.",
+            "web_search_upstream_error",
+            502,
+        ) from None
+    except TimeoutError:
+        raise WebSearchError(
+            "The web search service timed out. Please try again.",
+            "web_search_timeout",
+            504,
+        ) from None
+    except urllib.error.URLError as exc:
+        if isinstance(exc.reason, TimeoutError):
+            raise WebSearchError(
+                "The web search service timed out. Please try again.",
+                "web_search_timeout",
+                504,
+            ) from None
+        raise WebSearchError(
+            "Could not reach the web search service. Check your internet connection.",
+            "web_search_offline",
+            503,
+        ) from None
+    except (http.client.HTTPException, OSError):
+        raise WebSearchError(
+            "Connection to the web search service was interrupted.",
+            "web_search_offline",
+            503,
+        ) from None
+    except (json.JSONDecodeError, ValueError):
+        raise WebSearchError(
+            "Unexpected response from the web search service.",
+            "web_search_upstream_error",
+            502,
+        ) from None
+
+    results = body.get("results") if isinstance(body, dict) else None
+    if not isinstance(results, list):
+        return []
+
+    sanitized: list[dict] = []
+    for item in results:
+        if not isinstance(item, dict):
+            continue
+        url = sanitize_http_url(item.get("url"))
+        if not url:
+            continue
+        raw_content = item.get("raw_content")
+        snippet = _clean_text(item.get("content"), limit=320)
+        page_text = (
+            raw_content
+            if isinstance(raw_content, str) and raw_content.strip()
+            else (item.get("content") or "")
+        )
+        if not isinstance(page_text, str) or not page_text.strip():
+            continue
+        title = _clean_text(item.get("title"), limit=200) or url
+        sanitized.append(
+            {
+                "title": title,
+                "url": url,
+                "snippet": snippet,
+                "text": page_text[:MAX_SOURCE_TEXT_CHARS],
+            }
+        )
+    return sanitized
+
+
+_REAL_QUERY_TAVILY = query_tavily
+
+
+def build_attributed_passages(sources: list[dict]) -> list[dict]:
+    """Split overlapping source spans into disjoint passages carrying all source numbers."""
+    boundaries: set[int] = set()
+    for src in sources:
+        for start, end in src["spans"]:
+            if end > start:
+                boundaries.add(start)
+                boundaries.add(end)
+    if len(boundaries) < 2:
+        return []
+
+    points = sorted(boundaries)
+    raw_segments: list[list] = []
+    for i in range(len(points) - 1):
+        seg_start, seg_end = points[i], points[i + 1]
+        active = [
+            src["number"]
+            for src in sources
+            if any(s <= seg_start and seg_end <= e for s, e in src["spans"])
+        ]
+        if not active:
+            continue
+        if (
+            raw_segments
+            and raw_segments[-1][1] == seg_start
+            and raw_segments[-1][2] == active
+        ):
+            raw_segments[-1][1] = seg_end
+        else:
+            raw_segments.append([seg_start, seg_end, active])
+
+    return [
+        {
+            "id": idx,
+            "start": seg[0],
+            "end": seg[1],
+            "source_numbers": seg[2],
+        }
+        for idx, seg in enumerate(raw_segments)
+    ]
+
+
+def _append_source_hit(by_url: dict[str, dict], hit: dict) -> None:
+    url = sanitize_http_url(hit.get("url"))
+    if not url:
+        return
+    text = str(hit.get("text") or "")[:MAX_SOURCE_TEXT_CHARS]
+    if not text.strip():
+        return
+    key = canonical_url_key(url)
+    existing = by_url.get(key)
+    if existing is None:
+        if len(by_url) >= MAX_WEB_SOURCES:
+            return
+        by_url[key] = {
+            "title": _clean_text(hit.get("title"), limit=200) or url,
+            "url": url,
+            "snippet": _clean_text(hit.get("snippet"), limit=320),
+            "texts": [text],
+            "total_chars": len(text),
+        }
+        return
+    remaining = MAX_SOURCE_TEXT_CHARS - existing["total_chars"]
+    if remaining > 0 and text not in existing["texts"]:
+        clipped = text[:remaining]
+        existing["texts"].append(clipped)
+        existing["total_chars"] += len(clipped)
+    if not existing["snippet"] and hit.get("snippet"):
+        existing["snippet"] = _clean_text(hit.get("snippet"), limit=320)
+
+
+def run_web_search(
+    doc_text: str,
+    preprocessor,
+    *,
+    min_match_words: int = DEFAULT_MIN_MATCH_WORDS,
+    max_queries: int | None = None,
+    total_budget_s: float | None = None,
+    max_workers: int = MAX_CONCURRENCY,
+    query_fn=None,
+) -> dict:
+    """Search distinctive passages of `doc_text` on Tavily with bounded concurrency and time.
+
+    If a timeout, quota, or network error occurs after at least one query has
+    completed, returns the partial results collected so far with `partial=True`.
+    """
+    if query_fn is None:
+        if is_web_search_blocked_by_missing_auth():
+            raise WebSearchError(
+                "Web Search is disabled on public deployments until APP_PASSWORD is set.",
+                "web_search_auth_required",
+                503,
+            )
+        api_key = os.environ.get("TAVILY_API_KEY", "").strip()
+        if not api_key:
+            raise WebSearchError(
+                "Web Search is not configured on this server (missing TAVILY_API_KEY).",
+                "web_search_unconfigured",
+                503,
+            )
+    else:
+        api_key = os.environ.get("TAVILY_API_KEY", "").strip()
+
+    resolved_max = (
+        default_max_queries()
+        if max_queries is None
+        else max(MIN_MAX_QUERIES, min(MAX_MAX_QUERIES, int(max_queries)))
+    )
+    budget_s = (
+        default_total_budget_s() if total_budget_s is None else max(0.05, float(total_budget_s))
+    )
+    queries, total_candidates, sampled_ratio = select_distinctive_queries(
+        doc_text, preprocessor, max_queries=resolved_max, min_match_words=min_match_words
+    )
+
+    caller = query_fn or query_tavily
+    by_url: dict[str, dict] = {}
+    queries_completed = 0
+    partial = False
+    partial_reason: str | None = None
+    partial_message: str | None = None
+    first_error: WebSearchError | None = None
+    started = time.monotonic()
+    overall_deadline = started + budget_s
+    query_deadline = started + (budget_s * 0.85 if budget_s > 2.0 else budget_s * 0.9)
+    workers = max(1, min(max_workers, len(queries) or 1))
+
+    def _invoke(q: str) -> list[dict]:
+        if caller is _REAL_QUERY_TAVILY:
+            req_timeout = max(0.2, min(DEFAULT_TIMEOUT_S, query_deadline - time.monotonic()))
+            return query_tavily(q, api_key, timeout_s=req_timeout)
+        return caller(q, api_key)
+
+    if queries:
+        pool = ThreadPoolExecutor(max_workers=workers)
+        futures = [pool.submit(_invoke, q) for q in queries]
+        try:
+            remaining = max(0.01, query_deadline - time.monotonic())
+            for fut in as_completed(futures, timeout=remaining):
+                try:
+                    hits = fut.result()
+                except WebSearchError as exc:
+                    err = exc
+                except (http.client.HTTPException, OSError):
+                    err = WebSearchError(
+                        "Connection to the web search service was interrupted.",
+                        "web_search_offline",
+                        503,
+                    )
+                except Exception:
+                    err = WebSearchError(
+                        "A web search query failed unexpectedly.",
+                        "web_search_upstream_error",
+                        502,
+                    )
+                else:
+                    queries_completed += 1
+                    for hit in hits:
+                        _append_source_hit(by_url, hit)
+                    if time.monotonic() >= query_deadline:
+                        if queries_completed < len(queries):
+                            partial = True
+                            partial_reason = partial_reason or "web_search_timeout"
+                            partial_message = (
+                                partial_message
+                                or f"Time budget ({budget_s:.1f} s) reached; partial results."
+                            )
+                        break
+                    continue
+
+                if first_error is None:
+                    first_error = err
+                partial = True
+                partial_reason = partial_reason or err.code
+                partial_message = partial_message or err.message
+                if err.code in {"web_search_auth_error", "web_search_quota_exceeded"}:
+                    break
+        except TimeoutError:
+            partial = True
+            partial_reason = partial_reason or "web_search_timeout"
+            partial_message = (
+                partial_message
+                or f"Time budget ({budget_s:.1f} s) reached; showing results found so far."
+            )
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+
+    if queries and queries_completed == 0:
+        if first_error is not None:
+            raise first_error
+        raise WebSearchError(
+            "The web search service timed out before any query completed.",
+            "web_search_timeout",
+            504,
+        )
+
+    matched_sources: list[dict] = []
+    for entry in by_url.values():
+        if time.monotonic() >= overall_deadline:
+            partial = True
+            partial_reason = partial_reason or "web_search_timeout"
+            partial_message = (
+                partial_message
+                or f"Time budget ({budget_s:.1f} s) reached during matching; partial results."
+            )
+            break
+        combined_web_text = "\n\n".join(entry["texts"])[:MAX_SOURCE_TEXT_CHARS]
+        spans_doc, _ = matched_spans(
+            doc_text, combined_web_text, "text", "text", preprocessor
+        )
+        if not is_identical_text(doc_text, combined_web_text):
+            spans_doc = filter_by_word_count(doc_text, spans_doc, min_match_words)
+        merged = _merge_spans(spans_doc)
+        if not merged:
+            continue
+        coverage = _coverage_ratio(doc_text, merged)
+        if coverage <= 0.0:
+            continue
+        matched_sources.append(
+            {
+                "title": entry["title"],
+                "url": entry["url"],
+                "snippet": entry["snippet"],
+                "coverage": round(coverage, 4),
+                "spans": [[s, e] for s, e in merged],
+                "_chars": sum(e - s for s, e in merged),
+            }
+        )
+
+    matched_sources.sort(key=lambda s: (s["coverage"], s["_chars"], s["url"]), reverse=True)
+    sources: list[dict] = []
+    all_spans: list[tuple[int, int]] = []
+    for idx, src in enumerate(matched_sources, start=1):
+        tuple_spans = [(int(s), int(e)) for s, e in src["spans"]]
+        all_spans.extend(tuple_spans)
+        sources.append(
+            {
+                "number": idx,
+                "title": src["title"],
+                "url": src["url"],
+                "snippet": src["snippet"],
+                "coverage": src["coverage"],
+                "spans": src["spans"],
+            }
+        )
+
+    union_spans = _merge_spans(all_spans)
+    overall = _coverage_ratio(doc_text, union_spans)
+    passages = build_attributed_passages(sources)
+
+    return {
+        "overall_similarity": round(overall, 4),
+        "queries_used": len(queries),
+        "queries_completed": queries_completed,
+        "candidate_sentences_total": total_candidates,
+        "sampled_char_ratio": round(sampled_ratio, 4),
+        "max_queries": resolved_max,
+        "partial": partial,
+        "partial_reason": partial_reason,
+        "partial_message": partial_message,
+        "sources": sources,
+        "passages": passages,
+    }

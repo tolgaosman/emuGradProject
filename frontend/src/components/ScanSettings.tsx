@@ -15,12 +15,15 @@ const FALLBACK_CHOICES: Record<Mode, Algorithm[]> = {
 
 interface ScanSettingsProps {
   mode: Mode
+  isWeb?: boolean
   algorithm: Algorithm
   onAlgorithmChange: (algorithm: Algorithm) => void
   threshold: number
   onThresholdChange: (threshold: number) => void
   minMatchWords: number
   onMinMatchWordsChange: (words: number) => void
+  maxQueries?: number
+  onMaxQueriesChange?: (queries: number) => void
   excludedTerms: string[]
   onExcludedTermsChange: (terms: string[]) => void
   useDefaultExclusions: boolean
@@ -30,12 +33,15 @@ interface ScanSettingsProps {
 
 export function ScanSettings({
   mode,
+  isWeb,
   algorithm,
   onAlgorithmChange,
   threshold,
   onThresholdChange,
   minMatchWords,
   onMinMatchWordsChange,
+  maxQueries = 20,
+  onMaxQueriesChange,
   excludedTerms,
   onExcludedTermsChange,
   useDefaultExclusions,
@@ -138,7 +144,7 @@ export function ScanSettings({
       >
         <span>Options</span>
         <span className="disclosure-summary num">
-          {ALGORITHM_LABEL[algorithm]} · {minMatchWords}w
+          {isWeb ? `${maxQueries}q` : ALGORITHM_LABEL[algorithm]} · {minMatchWords}w
           {excludedTerms.length > 0 ? ` · +${excludedTerms.length}` : ''}
         </span>
         <motion.span animate={{ rotate: advancedOpen ? 180 : 0 }} transition={{ duration: 0.2, ease: EASE_OUT }}>
@@ -157,31 +163,56 @@ export function ScanSettings({
             transition={{ duration: 0.18, ease: EASE_OUT }}
           >
             <div className="advanced-inner">
-              <div className="field">
-                <span className="field-label" id={`${uid}-algorithm`}>
-                  Engine
-                </span>
-                <div className="chips" role="radiogroup" aria-labelledby={`${uid}-algorithm`} onKeyDown={handleChipKeys}>
-                  {choices.map((choice, i) => (
-                    <button
-                      key={choice}
-                      ref={(el) => {
-                        chipRefs.current[i] = el
-                      }}
-                      type="button"
-                      role="radio"
-                      aria-checked={choice === algorithm}
-                      tabIndex={choice === algorithm ? 0 : -1}
-                      className="chip"
-                      title={ALGORITHM_HINT[choice]}
-                      disabled={disabled}
-                      onClick={() => onAlgorithmChange(choice)}
-                    >
-                      {ALGORITHM_LABEL[choice]}
-                    </button>
-                  ))}
+              {isWeb && onMaxQueriesChange ? (
+                <div className="field">
+                  <div className="field-row">
+                    <label htmlFor={`${uid}-max-queries`} className="field-label">
+                      Max web queries
+                    </label>
+                    <output htmlFor={`${uid}-max-queries`} className="field-value num">
+                      {maxQueries}
+                    </output>
+                  </div>
+                  <input
+                    id={`${uid}-max-queries`}
+                    className="range"
+                    type="range"
+                    min={1}
+                    max={30}
+                    step={1}
+                    value={maxQueries}
+                    disabled={disabled}
+                    style={{ '--fill': `${((maxQueries - 1) / 29) * 100}%` } as CSSProperties}
+                    onChange={(e) => onMaxQueriesChange(Number(e.target.value))}
+                  />
                 </div>
-              </div>
+              ) : (
+                <div className="field">
+                  <span className="field-label" id={`${uid}-algorithm`}>
+                    Engine
+                  </span>
+                  <div className="chips" role="radiogroup" aria-labelledby={`${uid}-algorithm`} onKeyDown={handleChipKeys}>
+                    {choices.map((choice, i) => (
+                      <button
+                        key={choice}
+                        ref={(el) => {
+                          chipRefs.current[i] = el
+                        }}
+                        type="button"
+                        role="radio"
+                        aria-checked={choice === algorithm}
+                        tabIndex={choice === algorithm ? 0 : -1}
+                        className="chip"
+                        title={ALGORITHM_HINT[choice]}
+                        disabled={disabled}
+                        onClick={() => onAlgorithmChange(choice)}
+                      >
+                        {ALGORITHM_LABEL[choice]}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
 
               <div className="field">
                 <div className="field-row">

@@ -6,7 +6,7 @@ import { useFocusTrap } from '../../hooks/useFocusTrap'
 import type { ResultRow } from '../../lib/deriveResults'
 import { ALGORITHM_LABEL, formatPercent, pluralize } from '../../lib/format'
 import { EASE_OUT, spring } from '../../lib/motion'
-import { IDENTICAL_SCORE } from '../../lib/risk'
+import { isIdentical } from '../../lib/risk'
 import { ChevronIcon, CloseIcon, CompareIcon, DownloadIcon, FoldIcon, LinkIcon, RefreshIcon } from '../icons'
 import { ReviewFlag, RiskPill } from '../results/RiskPill'
 import { AlgorithmStrip } from './AlgorithmStrip'
@@ -155,7 +155,7 @@ export function ComparisonInspector({
     return () => window.removeEventListener('keydown', onKey)
   })
 
-  const identical = data ? data.file_a.text === data.file_b.text || row.score >= IDENTICAL_SCORE : false
+  const identical = isIdentical(row.score, row.identical)
   const noEvidence = data !== null && view === 'auto' && spansA.length === 0 && spansB.length === 0
   const matchedKgrams = data?.matched_kgrams ?? row.matchedKgrams
   const activePos = activeMatchId !== null ? matchIds.indexOf(activeMatchId) : -1
@@ -195,8 +195,7 @@ export function ComparisonInspector({
             </h2>
             <div className="inspector-meta">
               <span className="inspector-score num">{formatPercent(row.score)}</span>
-              <RiskPill score={row.score} />
-              {identical && <span className="badge badge-strong">Identical</span>}
+              <RiskPill score={row.score} identical={identical} />
               {row.flagged && <ReviewFlag />}
               <span className="inspector-facts">
                 {ALGORITHM_LABEL[algorithm]}

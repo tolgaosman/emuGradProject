@@ -10,10 +10,17 @@ const BANDS: readonly { band: RiskBand; min: number; label: string }[] = [
   { band: 'low', min: 0, label: 'Low' },
 ]
 
-/** Scores at or above this are treated as the same document (proposal item 1:
- * "checking if two documents are identical"). Coverage rarely reaches an exact
- * 1.0 because text before the first token and after the last is unmatched. */
+/** Legacy fallback cutoff used ONLY for older persisted records that predate
+ * the backend's explicit `identical` boolean flag. */
 export const IDENTICAL_SCORE = 0.995
+
+/** Trust the backend's explicit `identical` flag whenever present (so a 99.6%
+ * non-identical match with `identical: false` is never mislabeled Identical);
+ * fall back to `IDENTICAL_SCORE` only for legacy records lacking the flag. */
+export function isIdentical(score: number, identical?: boolean): boolean {
+  if (identical !== undefined) return identical
+  return score >= IDENTICAL_SCORE
+}
 
 export function riskBand(score: number): RiskBand {
   return (BANDS.find((b) => score >= b.min) ?? BANDS[BANDS.length - 1]).band

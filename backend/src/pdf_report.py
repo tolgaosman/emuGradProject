@@ -14,6 +14,7 @@ from .models import ASTModel, CosineModel, JaccardModel, WinnowingModel
 from .reporter import (
     _highlight_segments,
     _segments_to_html,
+    is_identical_text,
     matched_spans,
     model_spans,
 )
@@ -459,8 +460,9 @@ def _evidence_html(
         spans_a, spans_b = matched_spans(
             data_a["raw"], data_b["raw"], data_a["language"], data_b["language"], preprocessor
         )
-        spans_a = filter_by_word_count(data_a["raw"], spans_a, min_match_words)
-        spans_b = filter_by_word_count(data_b["raw"], spans_b, min_match_words)
+        if not is_identical_text(data_a["raw"], data_b["raw"]):
+            spans_a = filter_by_word_count(data_a["raw"], spans_a, min_match_words)
+            spans_b = filter_by_word_count(data_b["raw"], spans_b, min_match_words)
         pair_mode = (
             "code_similarity"
             if data_a["language"] in CODE_LANGUAGES or data_b["language"] in CODE_LANGUAGES
@@ -537,8 +539,9 @@ def build_full_pdf_bytes(
             sa, sb = matched_spans(
                 da["raw"], db["raw"], da["language"], db["language"], preprocessor
             )
-            sa = filter_by_word_count(da["raw"], sa, min_match_words)
-            sb = filter_by_word_count(db["raw"], sb, min_match_words)
+            if not is_identical_text(da["raw"], db["raw"]):
+                sa = filter_by_word_count(da["raw"], sa, min_match_words)
+                sb = filter_by_word_count(db["raw"], sb, min_match_words)
             algo_sc, m_sp = _compute_pair_models(
                 da["raw"], da["language"], sa, db["raw"], db["language"], sb, preprocessor
             )
@@ -594,3 +597,129 @@ def build_full_pdf_bytes(
                 overview_pdf = doc.tobytes()
 
     return _stamp_footers(overview_pdf, include_brand=True)
+
+
+def _break_long_runs(chunk: str) -> str:
+    return _LONG_RUN_RE.sub(
+        lambda m: "\n".join(m.group(0)[i : i + 80] for i in range(0, len(m.group(0)), 80)),
+        chunk,
+    )
+
+
+def _render_web_passages_html(text: str, passages: list[dict]) -> str:
+    """Render full document text with `[1]` / `[1, 2]` source-numbered highlights."""
+    ordered = sorted(passages, key=lambda p: (int(p["start"]), int(p["end"])))
+    parts: list[str] = []
+    cursor = 0
+    for passage in ordered:
+        start = max(cursor, min(len(text), int(passage["start"])))
+        end = max(start, min(len(text), int(passage["end"])))
+        if start > cursor:
+            parts.append(html.escape(_break_long_runs(text[cursor:start])))
+        if end > start:
+            nums = ", ".join(str(n) for n in passage.get("source_numbers", []))
+            tag = f'<span class="model-tag">[{html.escape(nums)}]</span> ' if nums else ""
+            parts.append(f"<mark>{tag}{html.escape(_break_long_runs(text[start:end]))}</mark>")
+        cursor = max(cursor, end)
+    if cursor < len(text):
+        parts.append(html.escape(_break_long_runs(text[cursor:])))
+    return "".join(parts)
+
+
+def build_web_pdf_bytes(
+    file_name: str,
+    doc_text: str,
+    web_search: dict,
+    *,
+    threshold: float = 0.70,
+    created_at: str | None = None,
+) -> bytes:
+    """Render a Web Search similarity report with numbered sources and highlights."""
+    from .web_search import sanitize_http_url
+
+    overall = float(web_search.get("overall_similarity", 0.0))
+    sources = web_search.get("sources") or []
+    passages = web_search.get("passages") or []
+    queries_used = int(web_search.get("queries_used", 0))
+    queries_completed = int(web_search.get("queries_completed", queries_used))
+    candidates = int(web_search.get("candidate_sentences_total", 0))
+    is_partial = bool(web_search.get("partial", False))
+    partial_message = str(web_search.get("partial_message") or "")
+
+    sub_parts = [
+        file_name,
+        f"Web similarity {overall * 100:.1f}%",
+        f"{len(sources)} matched {'source' if len(sources) == 1 else 'sources'}",
+        f"{queries_completed}/{queries_used} queries completed ({candidates} candidate sentences)",
+        f"threshold {threshold * 100:.0f}%",
+    ]
+    if is_partial:
+        sub_parts.append("PARTIAL RESULTS")
+    if created_at:
+        sub_parts.append(str(created_at)[:16].replace("T", " "))
+
+    caveat_html = (
+        '<p class="muted">'
+        f"Note: This percentage reflects only sources found via the {queries_completed} sampled "
+        f"queries out of {candidates} candidate sentences; actual web similarity may be higher."
+        "</p>"
+    )
+    if is_partial:
+        detail = f" ({html.escape(partial_message)})" if partial_message else ""
+        caveat_html += (
+            '<p class="flagged">'
+            f"Partial scan: search stopped early after {queries_completed} of {queries_used} "
+            f"queries{detail}. Showing matches found before interruption."
+            "</p>"
+        )
+
+    if sources:
+        rows_html = []
+        for src in sources:
+            num = int(src.get("number", 0))
+            title = html.escape(str(src.get("title") or "Untitled source"))
+            safe_url = sanitize_http_url(src.get("url"))
+            cov = float(src.get("coverage", 0.0)) * 100
+            url_html = (
+                f'<br/><span class="muted">{html.escape(safe_url)}</span>'
+                if safe_url
+                else ""
+            )
+            cls = ' class="flagged"' if float(src.get("coverage", 0.0)) >= threshold else ""
+            rows_html.append(
+                f"<tr>"
+                f'<td class="num">[{num}]</td>'
+                f"<td><b>{title}</b>{url_html}</td>"
+                f'<td class="num"><span{cls}>{cov:.1f}%</span></td>'
+                f"</tr>"
+            )
+        sources_html = (
+            "<h2>Matched Web Sources</h2>"
+            "<table><thead><tr>"
+            '<th class="num">#</th><th>Source</th><th class="num">Match</th>'
+            "</tr></thead><tbody>"
+            + "".join(rows_html)
+            + "</tbody></table>"
+        )
+    else:
+        sources_html = (
+            "<h2>Matched Web Sources</h2>"
+            '<p class="muted">No matching web sources were found for the queried passages.</p>'
+        )
+
+    doc_html = (
+        "<h2>Document Highlights</h2>"
+        '<p class="muted">Numbers in brackets [1], [1, 2] identify matching sources above.</p>'
+        f'<pre class="doc">{_render_web_passages_html(doc_text, passages)}</pre>'
+    )
+
+    page_html = (
+        "<html><body>"
+        "<h1>Web Search Similarity Report</h1>"
+        f'<p class="sub">{html.escape(" · ".join(sub_parts))}</p>'
+        + caveat_html
+        + sources_html
+        + doc_html
+        + "</body></html>"
+    )
+    return _stamp_footers(_render_story(page_html), include_brand=True)

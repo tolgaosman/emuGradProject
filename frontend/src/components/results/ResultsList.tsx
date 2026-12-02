@@ -192,7 +192,7 @@ export function ResultsList({ rows, layout, selectedId, onOpen, onDownloadPdf }:
                     </span>
                     <span className="result-score num">{formatPercent(row.score)}</span>
                     <span className="result-tags">
-                      <RiskPill score={row.score} />
+                      <RiskPill score={row.score} identical={row.identical} />
                       {row.flagged && <ReviewFlag compact />}
                     </span>
                   </button>

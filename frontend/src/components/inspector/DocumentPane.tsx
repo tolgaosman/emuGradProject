@@ -7,12 +7,16 @@ export interface TaggedSpan {
   start: number
   end: number
   kind?: 'literal' | 'structural'
+  label?: string
+  sourceNumbers?: readonly number[]
 }
 
 interface Token {
   text: string
   match: number | null
   isStart: boolean
+  label?: string
+  sourceNumbers?: readonly number[]
 }
 
 interface Line {
@@ -57,7 +61,13 @@ function toLines(text: string, spans: readonly TaggedSpan[]): Line[] {
         const isFirstAppearance = !seenMatchIds.has(span.id)
         if (isFirstAppearance) seenMatchIds.add(span.id)
         if (firstMatch === null) firstMatch = span.id
-        tokens.push({ text: text.slice(start, end), match: span.id, isStart: isFirstAppearance })
+        tokens.push({
+          text: text.slice(start, end),
+          match: span.id,
+          isStart: isFirstAppearance,
+          label: span.label,
+          sourceNumbers: span.sourceNumbers,
+        })
       }
       cursor = Math.max(cursor, end)
     }
@@ -121,6 +131,7 @@ interface DocumentPaneProps {
   text: string
   spans: readonly TaggedSpan[]
   activeMatchId: number | null
+  activeSourceNumber?: number | null
   syncNonce: number
   foldUnchanged: boolean
   wrap: boolean
@@ -133,6 +144,7 @@ export function DocumentPane({
   text,
   spans,
   activeMatchId,
+  activeSourceNumber = null,
   syncNonce,
   foldUnchanged,
   wrap,
@@ -215,33 +227,42 @@ export function DocumentPane({
                 className="doc-line"
                 data-touched={item.line.touched || undefined}
                 data-active-line={
-                  (activeMatchId !== null && item.line.tokens.some((t) => t.match === activeMatchId)) || undefined
+                  ((activeMatchId !== null && item.line.tokens.some((t) => t.match === activeMatchId)) ||
+                    (activeSourceNumber !== null &&
+                      item.line.tokens.some((t) => t.sourceNumbers?.includes(activeSourceNumber)))) ||
+                  undefined
                 }
               >
                 <span className="doc-line-no num" aria-hidden="true">
                   {item.line.lineNo}
                 </span>
                 <code className="doc-line-code">
-                  {item.line.tokens.map((token, j) =>
-                    token.match === null ? (
-                      token.text
-                    ) : (
+                  {item.line.tokens.map((token, j) => {
+                    if (token.match === null) return token.text
+                    const isActive =
+                      token.match === activeMatchId ||
+                      (activeSourceNumber !== null && Boolean(token.sourceNumbers?.includes(activeSourceNumber)))
+                    const tagText = token.label ?? `#${token.match + 1}`
+                    const titleText = token.sourceNumbers?.length
+                      ? `Matched web ${token.sourceNumbers.length === 1 ? 'source' : 'sources'} ${token.sourceNumbers.join(', ')} — click to view source`
+                      : `Match #${token.match + 1} — click to sync both panes`
+                    return (
                       <mark
                         key={j}
                         data-match={token.match}
-                        data-active={token.match === activeMatchId || undefined}
-                        title={`Match #${token.match + 1} — click to sync both panes`}
+                        data-active={isActive || undefined}
+                        title={titleText}
                         onClick={() => onSelectMatch(token.match!)}
                       >
                         {token.isStart && (
-                          <span className="match-tag num" aria-hidden="true">
-                            #{token.match + 1}
+                          <span className="match-tag num" aria-label={titleText}>
+                            {tagText}
                           </span>
                         )}
                         {token.text}
                       </mark>
-                    ),
-                  )}
+                    )
+                  })}
                   {item.line.tokens.length === 0 && '\u00A0'}
                 </code>
               </div>
