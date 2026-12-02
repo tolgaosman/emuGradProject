@@ -1,12 +1,13 @@
-import { riskBand, riskLabel } from '../../lib/risk'
+import { isIdentical, riskBand, riskLabel } from '../../lib/risk'
 import { FlagIcon } from '../icons'
 
 /** The similarity band for a score (report Table 57), coloured by severity. */
-export function RiskPill({ score }: { score: number }) {
-  const band = riskBand(score)
+export function RiskPill({ score, identical }: { score: number; identical?: boolean }) {
+  const exact = isIdentical(score, identical)
+  const band = exact ? 'veryhigh' : riskBand(score)
   return (
-    <span className="risk-pill" data-band={band}>
-      {riskLabel(band)}
+    <span className="risk-pill" data-band={band} data-identical={exact || undefined}>
+      {exact ? 'Identical' : riskLabel(band)}
     </span>
   )
 }

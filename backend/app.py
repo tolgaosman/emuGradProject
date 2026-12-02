@@ -1,4 +1,6 @@
 """ app.py — Flask REST API. """
+import base64
+import hmac
 import logging
 import os
 import re
@@ -13,22 +15,48 @@ from functools import lru_cache
 from urllib.parse import quote
 
 from dotenv import load_dotenv
-from flask import Flask, Response, jsonify, request
+from flask import Flask, Response, jsonify, request, send_from_directory
 from flask_cors import CORS
 from werkzeug.exceptions import HTTPException
 
 from src.audit import AuditLogger
-from src.engine import ALGORITHMS_BY_MODE, ScanEngine
+from src.engine import ALGORITHMS_BY_MODE, ScanEngine, ScanResult
 from src.language import MODES, detect_language, is_allowed_for_mode, language_for_extension
 from src.loader import MAX_BYTES, MAX_FILES, FileLoader, FileLoadError
 from src.matrix import ComparisonMatrix
 from src.models import ASTModel, CosineModel, JaccardModel, WinnowingModel
 from src.preprocessor import Preprocessor, load_raw_exclusion_terms
-from src.reporter import ReportGenerator, matched_spans, model_spans, paired_spans
+from src.reporter import (
+    ReportGenerator,
+    is_identical_text,
+    matched_spans,
+    model_spans,
+    paired_spans,
+)
 from src.repository import ScanRepository
 from src.similarity_index import DEFAULT_MIN_MATCH_WORDS, filter_by_word_count, pair_score
+from src.web_search import (
+    WebSearchError,
+    default_max_queries,
+    is_public_deploy,
+    is_web_search_blocked_by_missing_auth,
+    is_web_search_configured,
+    run_web_search,
+    web_search_unavailable_reason,
+)
 
 load_dotenv(os.path.join(os.path.dirname(__file__), ".env"))
+
+
+def _enforce_public_deploy_auth() -> None:
+    """Refuse to start in public deployments when `APP_PASSWORD` is missing."""
+    if is_public_deploy() and not os.environ.get("APP_PASSWORD", "").strip():
+        raise RuntimeError(
+            "Refusing to start: PLAGCHECK_PUBLIC_DEPLOY is enabled, so APP_PASSWORD must be set."
+        )
+
+
+_enforce_public_deploy_auth()
 
 _log_level = os.environ.get("LOG_LEVEL", "INFO").upper()
 logging.basicConfig(
@@ -138,9 +166,51 @@ def _handle_api_error(e: ApiError):
     return _error(e.message, e.code, e.status, **e.extra)
 
 
+@app.errorhandler(WebSearchError)
+def _handle_web_search_error(e: WebSearchError):
+    return _error(e.message, e.code, e.status)
+
+
+@app.before_request
+def _require_optional_basic_auth():
+    """Optional Basic Auth for public deployments when `APP_PASSWORD` is set.
+
+    `/api/status` stays open for container healthchecks. Local development and
+    tests leave `APP_PASSWORD` unset, so nothing prompts locally.
+    """
+    expected_pw = os.environ.get("APP_PASSWORD", "")
+    if not expected_pw or request.path == "/api/status" or request.method == "OPTIONS":
+        return None
+    expected_user = os.environ.get("APP_USERNAME", "admin")
+    auth_header = request.headers.get("Authorization", "")
+    if auth_header.startswith("Basic "):
+        try:
+            raw_bytes = base64.b64decode(auth_header[6:].strip())
+            try:
+                decoded = raw_bytes.decode("utf-8")
+            except UnicodeDecodeError:
+                decoded = raw_bytes.decode("latin-1")
+            user, _, pw = decoded.partition(":")
+            if hmac.compare_digest(
+                user.encode("utf-8"), expected_user.encode("utf-8")
+            ) and hmac.compare_digest(pw.encode("utf-8"), expected_pw.encode("utf-8")):
+                return None
+        except Exception:
+            pass
+    return Response(
+        "Authentication required.",
+        401,
+        {"WWW-Authenticate": 'Basic realm="PlagCheck"'},
+    )
+
+
 @app.errorhandler(HTTPException)
 def _handle_http_error(e: HTTPException):
     status = e.code or 500
+    if status == 404 and request.method == "GET" and not request.path.startswith("/api"):
+        spa = _try_serve_spa(request.path.lstrip("/"))
+        if spa is not None:
+            return spa
     message, code = _HTTP_CODES.get(status, (e.description or "Request failed.", "http_error"))
     return _error(message, code, status)
 
@@ -652,6 +722,190 @@ def api_check_sample():
     return _execute_scan(batch, params, scan_uuid, started, preprocessor)
 
 
+@app.route("/api/check-web", methods=["POST"])
+def api_check_web():
+    """Search distinctive passages of one uploaded text document on the web (Tavily).
+
+    Requires explicit per-scan user consent (`consent=true`) and `TAVILY_API_KEY`.
+    """
+    consent_raw = str(request.form.get("consent", "")).strip().lower()
+    if consent_raw not in {"1", "true", "yes"}:
+        raise _reject(
+            "Explicit consent is required before sending document excerpts to the search service.",
+            "consent_required",
+            400,
+        )
+
+    if is_web_search_blocked_by_missing_auth():
+        raise _reject(
+            "Web Search is disabled on public deployments until APP_PASSWORD is set.",
+            "web_search_auth_required",
+            503,
+        )
+
+    if not is_web_search_configured():
+        raise _reject(
+            "Web Search is not configured on this server (missing TAVILY_API_KEY).",
+            "web_search_unconfigured",
+            503,
+        )
+
+    uploads = request.files.getlist("files") or (
+        [request.files["file"]] if "file" in request.files else []
+    )
+    if len(uploads) != 1:
+        raise _reject("Web Search requires exactly 1 text document.", "invalid_file_count", 400)
+
+    params = _validate_params(
+        "text_similarity",
+        "auto",
+        request.form.get("threshold", str(DEFAULT_THRESHOLD)),
+        request.form.get("min_match_words", str(DEFAULT_MIN_MATCH_WORDS)),
+        request.form.get("excluded_terms"),
+        request.form.get("use_default_exclusions"),
+    )
+    raw_max_q = request.form.get("max_queries")
+    max_queries = None
+    if raw_max_q is not None and str(raw_max_q).strip() != "":
+        try:
+            max_queries = int(raw_max_q)
+        except ValueError:
+            raise _reject("max_queries must be an integer.", "invalid_max_queries", 400) from None
+        if not 1 <= max_queries <= 30:
+            raise _reject("max_queries must be between 1 and 30.", "invalid_max_queries", 400)
+
+    upload = uploads[0]
+    display = _display_name(upload.filename)
+    ext = os.path.splitext(display)[1].lower()
+    if not display or not is_allowed_for_mode(ext, "text_similarity"):
+        raise _reject(
+            "Web Search supports text documents only (.txt, .pdf, .docx).",
+            "unsupported_file_type",
+            400,
+        )
+
+    scan_uuid = str(uuid.uuid4())
+    started = time.perf_counter()
+    audit.log(
+        "SCAN_START",
+        scan_uuid=scan_uuid,
+        payload={
+            "files": [display],
+            "mode": "web_search",
+            "threshold": params.threshold,
+            "consent": True,
+        },
+    )
+
+    preprocessor = _preprocessor_for(params.excluded_terms, params.use_default_exclusions)
+    with tempfile.TemporaryDirectory(prefix="plagcheck_web_") as sandbox:
+        staged_path = os.path.join(sandbox, f"web_0{ext}")
+        upload.save(staged_path)
+        size_bytes = os.path.getsize(staged_path)
+        try:
+            raw_text = FileLoader().load(staged_path, mode="text_similarity")
+        except FileLoadError as exc:
+            audit.log(
+                "FILE_REJECTED",
+                scan_uuid=scan_uuid,
+                payload={"file": display, "error": str(exc)},
+            )
+            raise ApiError(str(exc), "file_load_error", 400) from None
+
+    web_data = run_web_search(
+        raw_text,
+        preprocessor,
+        min_match_words=params.min_match_words,
+        max_queries=max_queries,
+    )
+    overall = float(web_data["overall_similarity"])
+
+    scan_result = ScanResult(
+        mode="web_search",
+        names=[display],
+        algorithm="auto",
+        matrix=ComparisonMatrix([display]),
+        similarity_indices={display: overall},
+        source_breakdowns={display: []},
+    )
+    files_meta = [
+        {
+            "file_name": display,
+            "file_size_bytes": size_bytes,
+            "file_format": ext.lstrip(".").lower(),
+        }
+    ]
+    file_infos = [
+        {
+            "name": display,
+            "index": 0,
+            "language": "text",
+            "size_bytes": size_bytes,
+            "word_count": len(_WORD_RE.findall(raw_text)),
+        }
+    ]
+
+    try:
+        repository.save_scan(
+            "web_search",
+            params.threshold,
+            files_meta,
+            scan_result,
+            scan_uuid,
+            min_match_words=params.min_match_words,
+        )
+        repository.save_texts(
+            scan_uuid,
+            {display: {"raw": raw_text, "language": "text"}},
+            params.min_match_words,
+            excluded_terms=list(params.excluded_terms),
+            use_default_exclusions=params.use_default_exclusions,
+            web_search=web_data,
+        )
+    except OSError:
+        logger.exception("Failed to persist web search scan %s", scan_uuid)
+        raise ApiError(
+            "The scan completed, but its report could not be saved.", "storage_error", 500
+        ) from None
+
+    audit.log(
+        "SCAN_COMPLETE",
+        scan_uuid=scan_uuid,
+        payload={
+            "files": [display],
+            "mode": "web_search",
+            "threshold": params.threshold,
+            "overall_similarity": overall,
+            "source_count": len(web_data["sources"]),
+            "queries_used": web_data["queries_used"],
+        },
+    )
+
+    return jsonify({
+        "scan_id": scan_uuid,
+        "mode": "web_search",
+        "algorithm": "auto",
+        "threshold": params.threshold,
+        "min_match_words": params.min_match_words,
+        "matrix": {"names": [display], "scores": [[1.0]]},
+        "pairs": [],
+        "flagged": [],
+        "summary": {
+            "pair_count": 0,
+            "flagged_count": 1 if overall >= params.threshold else 0,
+            "max_score": overall,
+            "mean_score": overall,
+        },
+        "files": file_infos,
+        "duration_s": round(time.perf_counter() - started, 3),
+        "similarity_indices": {display: overall},
+        "source_breakdowns": {display: []},
+        "web_search": web_data,
+        "document_text": raw_text,
+        "errors": [],
+    })
+
+
 # -- Metadata endpoints ----------------------------------------------------------
 
 
@@ -665,6 +919,9 @@ def api_status():
         "uptime_s": round(time.monotonic() - _STARTED_AT),
         "offline": True,
         "storage": repository.storage_backend(),
+        "web_search_available": is_web_search_configured(),
+        "web_search_disabled_reason": web_search_unavailable_reason(),
+        "web_max_queries": default_max_queries(),
     })
 
 
@@ -756,14 +1013,16 @@ def api_report(scan_uuid):
     scan_uuid = str(scan_uuid)
     record = _require_scan(scan_uuid)
     matrix = _matrix_from_record(record)
-    texts = repository.load_texts(scan_uuid)
+    sidecar = repository.load_sidecar(scan_uuid)
+    texts = (sidecar.get("files", {}), int(sidecar.get("min_match_words", 0))) if sidecar else None
     min_match_words = record.get("min_match_words")
     if min_match_words is None:
         min_match_words = texts[1] if texts else DEFAULT_MIN_MATCH_WORDS
-    return jsonify({
+    mode = record.get("mode") or record.get("algorithm")
+    payload = {
         **record,
         "scan_id": scan_uuid,
-        "mode": record.get("mode") or record.get("algorithm"),
+        "mode": mode,
         "min_match_words": min_match_words,
         "matrix": {"names": matrix.names, "scores": matrix.as_numpy().tolist()},
         "similarity_indices": {
@@ -772,7 +1031,13 @@ def api_report(scan_uuid):
             if f.get("similarity_index") is not None
         },
         "comparison_available": texts is not None,
-    })
+    }
+    if mode == "web_search" and sidecar:
+        payload["web_search"] = sidecar.get("web_search")
+        files_map = sidecar.get("files") or {}
+        if matrix.names and matrix.names[0] in files_map:
+            payload["document_text"] = files_map[matrix.names[0]].get("raw", "")
+    return jsonify(payload)
 
 
 @app.route("/api/report/<uuid:scan_uuid>", methods=["DELETE"])
@@ -814,10 +1079,13 @@ def _pair_payload(scan_uuid: str, file_a: str, file_b: str):
         texts[file_b]["language"],
         preprocessor,
     )
+    if not is_identical_text(texts[file_a]["raw"], texts[file_b]["raw"]):
+        spans_a = filter_by_word_count(texts[file_a]["raw"], spans_a, min_match_words)
+        spans_b = filter_by_word_count(texts[file_b]["raw"], spans_b, min_match_words)
     return (
         texts,
-        filter_by_word_count(texts[file_a]["raw"], spans_a, min_match_words),
-        filter_by_word_count(texts[file_b]["raw"], spans_b, min_match_words),
+        spans_a,
+        spans_b,
         min_match_words,
         preprocessor,
     )
@@ -987,6 +1255,22 @@ def api_report_pdf(scan_uuid):
     scan_uuid = str(scan_uuid)
     record = _require_scan(scan_uuid)
     sidecar = repository.load_sidecar(scan_uuid)
+    mode = record.get("mode") or record.get("algorithm")
+    if mode == "web_search":
+        web_data = (sidecar or {}).get("web_search") or {}
+        files_list = record.get("files") or []
+        file_name = files_list[0]["file_name"] if files_list else "document.txt"
+        doc_text = ((sidecar or {}).get("files") or {}).get(file_name, {}).get("raw", "")
+        pdf = reporter.web_pdf_bytes(
+            file_name,
+            doc_text,
+            web_data,
+            threshold=record.get("threshold", DEFAULT_THRESHOLD),
+            created_at=record.get("timestamp") or record.get("created_at"),
+        )
+        return _attachment(
+            pdf, "application/pdf", _export_name(record, "Web Similarity Report", "pdf")
+        )
     texts = sidecar.get("files") if sidecar else None
     min_match_words = record.get("min_match_words")
     if min_match_words is None:
@@ -1073,6 +1357,28 @@ def api_report_heatmap(scan_uuid):
     if ref in names and len(names) > 1:
         title = f"{title} - {os.path.splitext(ref)[0]}"
     return _attachment(png, "image/png", _export_name(record, title, "png"))
+
+
+_FRONTEND_DIST = os.path.abspath(
+    os.environ.get(
+        "FRONTEND_DIST",
+        os.path.join(os.path.dirname(__file__), "..", "frontend", "dist"),
+    )
+)
+
+
+def _try_serve_spa(rel_path: str):
+    """Serve static assets or `index.html` from `_FRONTEND_DIST` when present."""
+    if not os.path.isdir(_FRONTEND_DIST):
+        return None
+    if rel_path:
+        candidate = os.path.abspath(os.path.join(_FRONTEND_DIST, rel_path))
+        if candidate.startswith(_FRONTEND_DIST + os.sep) and os.path.isfile(candidate):
+            return send_from_directory(_FRONTEND_DIST, rel_path)
+    index_path = os.path.join(_FRONTEND_DIST, "index.html")
+    if os.path.isfile(index_path):
+        return send_from_directory(_FRONTEND_DIST, "index.html")
+    return None
 
 
 if __name__ == "__main__":

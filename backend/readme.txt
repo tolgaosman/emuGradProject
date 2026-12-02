@@ -9,7 +9,8 @@ Algorithms : cosine (TF-IDF), winnowing, jaccard, ast (Python).
 Formats    : .txt, .pdf, .docx, .py, .java, .c, .h, .cpp, .cc, .hpp
 Interfaces : command-line (plagcheck.py), Flask REST API (app.py),
              React web UI (../frontend).
-Reports    : similarity_matrix.csv, comparison_report.html, similarity_heatmap.png
+Reports    : similarity_matrix.csv, matrix.xlsx, comparison_report.html,
+             report.pdf (full & web search), pair-pdf, similarity_heatmap.png
 
 
 PREREQUISITES
@@ -35,7 +36,7 @@ never downloaded — the app stays fully offline, including on first run.
 CONFIGURATION
 -------------
 Settings live in backend/.env :
-    APP_PORT=5000
+    APP_PORT=5001
     DB_HOST=localhost
     DB_NAME=plagcheck_db
     DB_USER=plagcheck_user
@@ -45,6 +46,8 @@ Settings live in backend/.env :
     DEFAULT_MODE=text_similarity
     LOG_LEVEL=INFO
     RETENTION_DAYS=90
+    TAVILY_API_KEY=                  (optional, enables Web Search mode)
+    WEB_SEARCH_MAX_QUERIES=20        (max distinctive sentences per web scan)
 
 Academic exclusion list: config/exclusions.txt.
 Override with --exclusions <path> or the EXCLUSIONS_PATH /
@@ -89,26 +92,26 @@ or below the current directory, or use absolute paths.
 
 REST API USAGE  (run from inside backend/)
 ---------------------------------------------
-    python app.py                 # http://localhost:$APP_PORT (default 5000)
+    python app.py                 # http://localhost:$APP_PORT (default 5001)
 
-    GET    /api/status                        health check + storage backend
+    GET    /api/status                        health check + storage + web status
     GET    /api/modes                         list scanning modes
     GET    /api/algorithms                    list algorithm choices per mode
-    POST   /api/detect-language                guess a pasted snippet's language
-    POST   /api/check                          run a comparison (multipart: files[],
-                                               mode, algorithm, threshold,
-                                               min_match_words)
-    GET    /api/scans                          recent scans, newest first
-    GET    /api/report/<scan_id>               retrieve a previous scan
-    DELETE /api/report/<scan_id>               delete a scan and its stored text
-    GET    /api/report/<scan_id>/pair/<a>/<b>
-                                               both files' text + matched-span offsets
-    GET    /api/report/<scan_id>/pair-pdf/<a>/<b>
-                                               the same comparison as a downloadable PDF
-                                               with the matched regions highlighted
-    GET    /api/report/<scan_id>/matrix.csv    similarity matrix as CSV
-    GET    /api/report/<scan_id>/report.html   full HTML comparison report
-    GET    /api/report/<scan_id>/heatmap.png   300 DPI similarity heatmap
+    GET    /api/exclusions                    list default exclusion terms
+    POST   /api/detect-language               guess a pasted snippet's language
+    POST   /api/check                         run an offline comparison
+    POST   /api/check-sample                  run built-in text/code demo preset
+    POST   /api/check-web                     run Web Search (consent=true + TAVILY_API_KEY)
+    GET    /api/scans                         recent scans, newest first
+    GET    /api/report/<scan_id>              retrieve a previous scan
+    DELETE /api/report/<scan_id>              delete a scan and its stored text
+    GET    /api/report/<scan_id>/pair/<a>/<b> both files' text + matched spans
+    GET    /api/report/<scan_id>/pair-pdf/<a>/<b> highlighted pair PDF
+    GET    /api/report/<scan_id>/report.pdf   complete multi-page PDF report
+    GET    /api/report/<scan_id>/matrix.xlsx  styled 3-sheet Excel workbook
+    GET    /api/report/<scan_id>/matrix.csv   similarity matrix as CSV
+    GET    /api/report/<scan_id>/report.html  full HTML comparison report
+    GET    /api/report/<scan_id>/heatmap.png  300 DPI similarity heatmap
 
 Errors always come back as {error, code, ...} JSON, including for
 oversize/not-found/method-not-allowed requests.

@@ -1,8 +1,9 @@
-import type { Algorithm, Language, Mode } from '../api/types'
+import type { Algorithm, Language, PersistedMode } from '../api/types'
 
-export const MODE_LABEL: Record<Mode, string> = {
+export const MODE_LABEL: Record<PersistedMode, string> = {
   text_similarity: 'Text',
   code_similarity: 'Code',
+  web_search: 'Web Search',
 }
 
 export const ALGORITHM_LABEL: Record<Algorithm, string> = {

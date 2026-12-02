@@ -11,7 +11,7 @@ shows.
 import itertools
 import re
 
-from .reporter import _merge_spans, matched_spans
+from .reporter import _merge_spans, is_identical_text, matched_spans
 
 #: Turnitin's default "exclude matches smaller than N words" setting.
 DEFAULT_MIN_MATCH_WORDS = 8
@@ -81,10 +81,13 @@ def compute_all(
         spans_a, spans_b = matched_spans(
             data_a["raw"], data_b["raw"], data_a["language"], data_b["language"], preprocessor
         )
-        pair_spans[(name_a, name_b)] = (
-            filter_by_word_count(data_a["raw"], spans_a, min_match_words),
-            filter_by_word_count(data_b["raw"], spans_b, min_match_words),
-        )
+        if is_identical_text(data_a["raw"], data_b["raw"]):
+            pair_spans[(name_a, name_b)] = (spans_a, spans_b)
+        else:
+            pair_spans[(name_a, name_b)] = (
+                filter_by_word_count(data_a["raw"], spans_a, min_match_words),
+                filter_by_word_count(data_b["raw"], spans_b, min_match_words),
+            )
 
     indices: dict[str, float] = {}
     breakdowns: dict[str, list[dict]] = {}
@@ -140,7 +143,11 @@ def pairwise_matches(
         spans_in_target, _ = matched_spans(
             target["raw"], other["raw"], target["language"], other["language"], preprocessor
         )
-        spans = filter_by_word_count(target["raw"], spans_in_target, min_match_words)
+        spans = (
+            spans_in_target
+            if is_identical_text(target["raw"], other["raw"])
+            else filter_by_word_count(target["raw"], spans_in_target, min_match_words)
+        )
         if spans:
             matches[other_name] = spans
     return matches

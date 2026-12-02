@@ -46,7 +46,7 @@ export function SimilarityIndexPanel({
                   {words !== undefined && <span className="index-words num">{words.toLocaleString()}w</span>}
                 </div>
                 <div className="index-score-group">
-                  <RiskPill score={index} />
+                  <RiskPill score={index} identical={false} />
                   <span className="index-value num" data-band={riskBand(index)}>
                     {formatPercent(index)}
                   </span>

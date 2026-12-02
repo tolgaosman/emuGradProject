@@ -8,6 +8,7 @@ import type { ExportKind } from './ExportMenu'
 import { IdleState } from './IdleState'
 import { ProgressState } from './ProgressState'
 import { ResultsView } from './ResultsView'
+import { WebSearchResults } from './WebSearchResults'
 
 interface ResultsCanvasProps {
   state: ScanState
@@ -65,7 +66,17 @@ export function ResultsCanvas({
           />
         )}
 
-        {state.status === 'ready' && model && (
+        {state.status === 'ready' && state.result.mode === 'web_search' && (
+          <WebSearchResults
+            result={state.result}
+            threshold={threshold}
+            exportBusy={exportBusy}
+            onExport={onExport}
+            onNewScan={onReset}
+          />
+        )}
+
+        {state.status === 'ready' && state.result.mode !== 'web_search' && model && (
           <ResultsView
             result={state.result}
             model={model}

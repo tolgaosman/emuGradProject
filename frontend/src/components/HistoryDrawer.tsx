@@ -152,7 +152,12 @@ export function HistoryDrawer({ currentScanId, onOpenScan, onDeleted, onClose }:
                         <span className="history-files truncate" title={scan.file_names.join('\n')}>
                           {describeFiles(scan.file_names)}
                         </span>
-                        {scan.max_score !== null && <RiskPill score={scan.max_score} />}
+                        {scan.max_score !== null && (
+                          <RiskPill
+                            score={scan.max_score}
+                            identical={scan.mode === 'web_search' ? false : undefined}
+                          />
+                        )}
                       </span>
                       <span className="history-meta">
                         {MODE_LABEL[scan.mode]} · {pluralize(scan.file_names.length, 'file')}

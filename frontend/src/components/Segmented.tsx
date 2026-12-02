@@ -7,6 +7,8 @@ export interface SegmentedOption<T extends string> {
   value: T
   label: string
   icon?: ReactNode
+  disabled?: boolean
+  disabledReason?: string
 }
 
 interface SegmentedProps<T extends string> {
@@ -43,9 +45,14 @@ export function Segmented<T extends string>({
     const step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[e.key]
     if (step === undefined) return
     e.preventDefault()
-    const next = (activeIndex + step + options.length) % options.length
-    onChange(options[next].value)
-    refs.current[next]?.focus()
+    for (let offset = 1; offset <= options.length; offset += 1) {
+      const next = (activeIndex + step * offset + options.length) % options.length
+      if (!options[next].disabled) {
+        onChange(options[next].value)
+        refs.current[next]?.focus()
+        return
+      }
+    }
   }
 
   return (
@@ -58,6 +65,7 @@ export function Segmented<T extends string>({
     >
       {options.map((option, i) => {
         const selected = option.value === value
+        const isDisabled = Boolean(disabled || option.disabled)
         return (
           <button
             key={option.value}
@@ -68,12 +76,12 @@ export function Segmented<T extends string>({
             role="radio"
             aria-checked={selected}
             aria-label={iconOnly ? option.label : undefined}
-            title={iconOnly ? option.label : undefined}
+            title={option.disabledReason ?? (iconOnly ? option.label : undefined)}
             tabIndex={selected ? 0 : -1}
             className="segmented-option"
             data-selected={selected || undefined}
-            disabled={disabled}
-            onClick={() => onChange(option.value)}
+            disabled={isDisabled}
+            onClick={() => !isDisabled && onChange(option.value)}
           >
             {selected && (
               <motion.span

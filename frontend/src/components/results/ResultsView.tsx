@@ -163,6 +163,7 @@ export function ResultsView({
                   <HeatmapGrid
                     names={ready.names}
                     scores={ready.scores}
+                    rows={ready.rows}
                     threshold={threshold}
                     reference={ready.reference}
                     onSelect={(a, b) => {

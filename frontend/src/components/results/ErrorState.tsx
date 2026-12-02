@@ -26,6 +26,34 @@ const COPY: Record<string, { title: string; body: string }> = {
     title: 'This report is no longer available',
     body: 'It may have been deleted, or it passed the 90-day retention period.',
   },
+  web_search_unconfigured: {
+    title: 'Web Search is not configured',
+    body: 'Set TAVILY_API_KEY in backend/.env on the server to enable Web Search. Offline comparison modes continue to work normally.',
+  },
+  web_search_auth_required: {
+    title: 'Access protection required for Web Search',
+    body: 'On public deployments, configure APP_PASSWORD (behind HTTPS) before enabling Web Search.',
+  },
+  consent_required: {
+    title: 'Confirmation required',
+    body: 'Web Search only runs after you confirm that document excerpts may be sent to Tavily.',
+  },
+  web_search_quota_exceeded: {
+    title: 'Search API quota exceeded',
+    body: 'The Tavily API rate limit or monthly quota has been reached. Try again later or use offline comparison modes.',
+  },
+  web_search_timeout: {
+    title: 'Web search timed out',
+    body: 'The search service did not respond in time. Try again or lower the maximum query count in Options.',
+  },
+  web_search_offline: {
+    title: 'No internet connection for Web Search',
+    body: 'Could not reach the Tavily search service. Check your connection, or switch to One vs many / Batch for offline checks.',
+  },
+  web_search_auth_error: {
+    title: 'Web Search API key rejected',
+    body: 'Tavily rejected the configured TAVILY_API_KEY. Verify the key in backend/.env and restart the server.',
+  },
 }
 
 interface ErrorStateProps {

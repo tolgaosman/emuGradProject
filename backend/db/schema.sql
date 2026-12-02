@@ -95,7 +95,7 @@ ALTER TABLE scan_algorithm DROP CONSTRAINT IF EXISTS chk_algorithm_name;
 ALTER TABLE scan_algorithm ADD CONSTRAINT chk_algorithm_name CHECK (
  algorithm_name IN (
    'cosine','winnowing','jaccard','ast','all','auto',
-   'code_similarity','text_similarity'
+   'code_similarity','text_similarity','web_search'
  )
 );
 

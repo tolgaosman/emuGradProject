@@ -352,7 +352,10 @@ def test_report_pair_honors_min_match_words(client):
         "mode": "text_similarity",
         "threshold": "0.1",
         "min_match_words": "1000",  # nothing is this long -> no spans survive
-        "files": [_upload("a.txt", body_text), _upload("b.txt", body_text)],
+        "files": [
+            _upload("a.txt", body_text),
+            _upload("b.txt", body_text + " Unique trailing remark only in file b."),
+        ],
     }
     scan_id = client.post(
         "/api/check", data=data, content_type="multipart/form-data"
@@ -450,7 +453,10 @@ def test_report_pair_pdf_honors_min_match_words(client):
         "mode": "text_similarity",
         "threshold": "0.1",
         "min_match_words": "1000",  # nothing is this long -> no spans survive
-        "files": [_upload("a.txt", body_text), _upload("b.txt", body_text)],
+        "files": [
+            _upload("a.txt", body_text),
+            _upload("b.txt", body_text + " Unique trailing remark only in file b."),
+        ],
     }
     scan_id = client.post(
         "/api/check", data=data, content_type="multipart/form-data"

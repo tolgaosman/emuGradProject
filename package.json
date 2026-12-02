@@ -4,7 +4,8 @@
   "scripts": {
     "dev": "npm --prefix frontend run dev",
     "api": "backend\\venv\\Scripts\\python.exe backend/app.py",
-    "build": "npm --prefix frontend run build && node -e \"require('fs').cpSync('frontend/dist', '.', {recursive: true})\"",
-    "lint": "npm --prefix frontend run lint"
+    "build": "npm --prefix frontend run build",
+    "lint": "npm --prefix frontend run lint",
+    "test:e2e": "npm --prefix frontend run test:e2e"
   }
 }

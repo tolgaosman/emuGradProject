@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from . import similarity_index
 from .matrix import ComparisonMatrix
 from .models import ASTModel, CosineModel, JaccardModel, WinnowingModel
+from .reporter import is_identical_text
 
 #: Algorithms selectable per similarity mode, in UI display order. "auto" is
 #: the default and scores by matched-span coverage (see `compute`); the rest
@@ -31,6 +32,8 @@ class ScanResult:
     #: Distinct shared k-grams per unordered pair, keyed `(name_a, name_b)` in
     #: `names` order — the "number of k-grams matched" FR-10 reports.
     matched_kgrams: dict[tuple[str, str], int] = field(default_factory=dict)
+    #: Unordered pairs `(name_a, name_b)` whose non-empty text is identical.
+    identical_pairs: set[tuple[str, str]] = field(default_factory=set)
 
     def pairs(self, threshold: float) -> list[dict]:
         """Every unique pair with its score, flag and matched k-gram count."""
@@ -41,6 +44,7 @@ class ScanResult:
                 **pair,
                 "flagged": pair["score"] >= threshold,
                 "matched_kgrams": self.matched_kgrams.get((pair["file_a"], pair["file_b"]), 0),
+                "identical": (pair["file_a"], pair["file_b"]) in self.identical_pairs,
             }
             for pair in self.matrix.all_pairs()
         ]
@@ -108,6 +112,8 @@ class ScanEngine:
                 score = self._compute_pair(data_a, data_b)
             matrix.set(i, j, score)
             result.matched_kgrams[(name_a, name_b)] = len(kgram_sets[name_a] & kgram_sets[name_b])
+            if is_identical_text(data_a["raw"], data_b["raw"]):
+                result.identical_pairs.add((name_a, name_b))
         result.matrix = matrix
 
         return result

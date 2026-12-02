@@ -3,10 +3,12 @@
 PlagCheck is a **local-execution** plagiarism and file-similarity detector, built
 for the CMSE 405 graduation project. It ingests documents or source files,
 normalizes their text, compares every pair with one or more similarity
-algorithms, and produces CSV / HTML / PDF / heatmap reports with the matching
-passages highlighted. No document ever leaves the machine it runs on — there
-is no AI-generation detection and no internet/external-API comparison
-anywhere in the system.
+algorithms, and produces CSV / Excel (`.xlsx`) / HTML / PDF / heatmap reports
+with the matching passages highlighted. Local modes (**One vs many**, **Batch**,
+and CLI) run 100% offline with zero network calls and no AI-generation
+detection. An optional, bounded **Web Search** workspace (Text mode only) can
+also query up to 20 distinctive passages via the Tavily Search API after
+explicit per-scan user consent when `TAVILY_API_KEY` is configured.
 
 ## Features
 
@@ -17,18 +19,25 @@ anywhere in the system.
   normalized Python **AST** comparison that is robust to variable/function
   renaming. The default score (`auto`) is matched-span coverage — the same
   evidence the comparison view highlights — rather than a single raw model.
-- **Two workflows in the web UI** — check one document against many, or a
-  full class batch, all-vs-all.
+- **Three workflows in the web UI** — **One vs many** (reference document vs
+  candidates), **Batch** (all-vs-all class submissions), and optional **Web
+  Search** (single text document searched via Tavily with numbered source
+  attribution `[1]`, `[1, 2]`, bidirectional navigation, and explicit per-scan
+  consent).
 - **Academic exclusion list** — `backend/config/exclusions.txt` removes
   academic/template boilerplate (abstract, methodology, references, …) from
   prose comparisons to reduce false positives.
-- **Similarity Index** — a Turnitin-style "% of this document found
-  elsewhere," with a ranked source breakdown, alongside the pairwise matrix.
+- **Similarity Index & Algorithm Strip** — Turnitin-style "% of this document
+  found elsewhere" with ranked source breakdown, plus per-model highlight
+  switching (`Coverage`, `Cosine`, `Winnowing`, `Jaccard`, `AST`) in the
+  side-by-side comparison inspector.
 - **Audit logging** — events are written to a PostgreSQL `audit_log` table,
   with an automatic fallback to a local log file when no database is
   available.
-- **Reports** — CSV matrix, self-contained HTML report, 300 DPI heatmap PNG,
-  and a per-pair highlighted PDF export.
+- **Reports** — CSV matrix, styled 3-sheet Excel workbook (`matrix.xlsx`),
+  self-contained HTML report, 300 DPI heatmap PNG, multi-page full PDF report
+  (`report.pdf`, including numbered web sources for Web Search), and per-pair
+  highlighted PDF export.
 - **Three interfaces** — a command-line tool (`plagcheck.py`), a Flask REST
   API (`app.py`), and a React web UI (`frontend/`).
 
@@ -67,7 +76,7 @@ Configuration lives in `backend/.env`:
 
 | Key                 | Default            | Description                            |
 | -------------------- | ------------------- | --------------------------------------- |
-| `APP_PORT`           | `5000`              | Flask API port                          |
+| `APP_PORT`           | `5001`              | Flask API port (local dev)              |
 | `DB_HOST`            | `localhost`         | PostgreSQL host                         |
 | `DB_NAME`            | `plagcheck_db`      | Database name                           |
 | `DB_USER`            | `plagcheck_user`    | Database user                           |
@@ -77,6 +86,9 @@ Configuration lives in `backend/.env`:
 | `DEFAULT_MODE`       | `text_similarity`   | Default scanning mode                   |
 | `LOG_LEVEL`          | `INFO`              | Python logging level                    |
 | `RETENTION_DAYS`     | `90`                | How long scans/text sidecars are kept   |
+| `TAVILY_API_KEY`     | — (optional)        | Enables Web Search workspace when set   |
+| `WEB_SEARCH_MAX_QUERIES` | `20`            | Max distinctive sentences per web scan  |
+| `APP_USERNAME` / `APP_PASSWORD` | — (optional) | Enables HTTP Basic Auth on public hosts |
 
 **Exclusion list:** `backend/config/exclusions.txt` holds the academic/
 template terms to ignore. Override the path with `--exclusions <path>` or
@@ -129,21 +141,26 @@ This prints flagged pairs and writes `similarity_matrix.csv`,
 Start the server from inside `backend/`:
 
 ```bash
-python app.py    # serves on http://localhost:$APP_PORT (default 5000)
+python app.py    # serves on http://localhost:$APP_PORT (default 5001)
 ```
 
 | Method   | Endpoint                              | Description                                |
 | -------- | -------------------------------------- | -------------------------------------------- |
-| `GET`    | `/api/status`                         | Health check + storage backend               |
+| `GET`    | `/api/status`                         | Health check + storage + Web Search status   |
 | `GET`    | `/api/modes`                          | List scanning modes                          |
 | `GET`    | `/api/algorithms`                     | List algorithm choices per mode              |
+| `GET`    | `/api/exclusions`                     | List default academic exclusion terms        |
 | `POST`   | `/api/detect-language`                | Guess a pasted snippet's language            |
-| `POST`   | `/api/check`                          | Run a comparison (`multipart/form-data`)     |
+| `POST`   | `/api/check`                          | Run an offline comparison (`multipart/form-data`) |
+| `POST`   | `/api/check-sample`                   | Run a 1-click demo preset (`text` / `code`)  |
+| `POST`   | `/api/check-web`                      | Run Web Search (`consent=true` + `TAVILY_API_KEY`) |
 | `GET`    | `/api/scans`                          | Recent scans, newest first                   |
 | `GET`    | `/api/report/<scan_id>`               | Retrieve a previous scan                     |
 | `DELETE` | `/api/report/<scan_id>`               | Delete a scan and its stored text            |
 | `GET`    | `/api/report/<scan_id>/pair/<a>/<b>`  | Both files' text + matched-span offsets      |
 | `GET`    | `/api/report/<scan_id>/pair-pdf/<a>/<b>` | Highlighted PDF of one comparison         |
+| `GET`    | `/api/report/<scan_id>/report.pdf`    | Complete multi-page PDF similarity report    |
+| `GET`    | `/api/report/<scan_id>/matrix.xlsx`   | Styled 3-sheet Excel similarity workbook     |
 | `GET`    | `/api/report/<scan_id>/matrix.csv`    | Similarity matrix as CSV                     |
 | `GET`    | `/api/report/<scan_id>/report.html`   | Full HTML comparison report                  |
 | `GET`    | `/api/report/<scan_id>/heatmap.png`   | 300 DPI similarity heatmap                   |
@@ -252,3 +269,22 @@ emuGradProject/
         ├── db.py                 # shared PostgreSQL connection helper
         └── models/               # cosine, winnowing, jaccard, ast
 ```
+
+## Docker / Coolify Deployment
+
+The root `Dockerfile` builds the React frontend and serves both the SPA and
+Flask API from a single Gunicorn container on port `4002` (with
+`PLAGCHECK_PUBLIC_DEPLOY=1`).
+
+- **Persistent storage:** Mount a persistent volume to `/app/backend/output`
+  in Coolify so saved JSON scan records, raw-text sidecars, and audit logs
+  survive container redeploys (or configure PostgreSQL via `DB_*` env vars).
+- **Access protection & HTTPS (required for Web Search):** On public
+  deployments (`PLAGCHECK_PUBLIC_DEPLOY=1`), **Web Search stays disabled until
+  `APP_PASSWORD` is configured** (enabling HTTP Basic Auth on all routes except
+  `GET /api/status`). Always terminate **HTTPS/TLS** in front of the container
+  (e.g. Coolify's reverse proxy / domain TLS) so Basic Auth credentials and
+  uploaded documents are never transmitted in plaintext.
+- **Secrets:** Never bake `backend/.env` into the image (excluded via
+  `.dockerignore`). Pass `APP_USERNAME`, `APP_PASSWORD`, and optional
+  `TAVILY_API_KEY` as environment variables in Coolify.

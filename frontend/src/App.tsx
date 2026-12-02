@@ -13,6 +13,8 @@ import { RunBar } from './components/RunBar'
 import type { RunPhase } from './components/RunBar'
 import { ScanSettings } from './components/ScanSettings'
 import { Segmented } from './components/Segmented'
+import type { SegmentedOption } from './components/Segmented'
+import { WebConsentDialog } from './components/WebConsentDialog'
 import { useApiStatus } from './hooks/useApiStatus'
 import { useScan } from './hooks/useScan'
 import { useTheme } from './hooks/useTheme'
@@ -22,11 +24,7 @@ import type { ResultRow, Workspace } from './lib/deriveResults'
 import { stem } from './lib/format'
 
 const DEFAULT_THRESHOLD = 0.7
-
-const WORKSPACE_OPTIONS: readonly { value: Workspace; label: string }[] = [
-  { value: 'one-to-many', label: 'One vs many' },
-  { value: 'batch', label: 'Batch' },
-]
+const DEFAULT_WEB_MAX_QUERIES = 20
 
 const EXPORT_NAMES: Record<ExportKind, string> = {
   pdf: 'Similarity Report.pdf',
@@ -40,6 +38,9 @@ function App() {
   const [reference, setReference] = useState<File[]>([])
   const [candidates, setCandidates] = useState<File[]>([])
   const [batch, setBatch] = useState<File[]>([])
+  const [webFiles, setWebFiles] = useState<File[]>([])
+  const [maxQueries, setMaxQueries] = useState(DEFAULT_WEB_MAX_QUERIES)
+  const [consentOpen, setConsentOpen] = useState(false)
   const [algorithm, setAlgorithm] = useState<Algorithm>('auto')
   const [threshold, setThreshold] = useState(DEFAULT_THRESHOLD)
   const [minMatchWords, setMinMatchWords] = useState(DEFAULT_MIN_MATCH_WORDS)
@@ -51,18 +52,42 @@ function App() {
   const [historyOpen, setHistoryOpen] = useState(false)
   const [exportBusy, setExportBusy] = useState<ExportKind | null>(null)
 
-  const { state, start, startSample, open, reset } = useScan()
+  const { state, start, startWeb, startSample, open, reset } = useScan()
   const { theme, toggleTheme } = useTheme()
   const { status: apiStatus, retry: retryStatus } = useApiStatus()
   const toast = useToast()
 
+  const webDisabledReason =
+    mode === 'code_similarity'
+      ? 'Web Search is only available in Text mode (.txt, .pdf, .docx).'
+      : apiStatus.state === 'online' && apiStatus.webSearchAvailable === false
+        ? apiStatus.webSearchDisabledReason === 'auth_required'
+          ? 'Web Search disabled on public server until APP_PASSWORD is configured.'
+          : 'Web Search disabled: set TAVILY_API_KEY in backend/.env to enable.'
+        : undefined
+
+  const workspaceOptions: readonly SegmentedOption<Workspace>[] = [
+    { value: 'one-to-many', label: 'One vs many' },
+    { value: 'batch', label: 'Batch' },
+    {
+      value: 'web',
+      label: 'Web Search',
+      disabled: Boolean(webDisabledReason),
+      disabledReason: webDisabledReason,
+    },
+  ]
+
   const busy = state.status === 'uploading' || state.status === 'processing' || state.status === 'loading'
   const result = state.status === 'ready' ? state.result : null
-  const files = workspace === 'one-to-many' ? [...reference, ...candidates] : batch
+  const files = workspace === 'one-to-many' ? [...reference, ...candidates] : workspace === 'batch' ? batch : webFiles
   const hasZipInBatch = workspace === 'batch' && batch.some((f) => f.name.toLowerCase().endsWith('.zip'))
 
   const blockedReason = (() => {
     if (apiStatus.state === 'offline') return 'Server unreachable'
+    if (workspace === 'web') {
+      if (webDisabledReason) return mode === 'code_similarity' ? 'Text mode only' : 'API key missing'
+      return webFiles.length === 0 ? 'Add 1 text document' : null
+    }
     if (workspace === 'batch') {
       return batch.length < 2 && !hasZipInBatch ? 'Add at least 2 files' : null
     }
@@ -89,7 +114,10 @@ function App() {
       (runSignature !== '' && runSignature !== currentExclSig))
 
   const syncLoadedScan = (scan: CheckResponse) => {
-    if (scan.mode !== mode) {
+    if (scan.mode === 'web_search') {
+      setMode('text_similarity')
+      setWorkspace('web')
+    } else if (scan.mode !== mode) {
       setMode(scan.mode)
     }
     setAlgorithm(scan.algorithm)
@@ -101,21 +129,34 @@ function App() {
     if (next === mode) return
     setMode(next)
     setAlgorithm('auto')
-    const setAside = [reference, candidates, batch].reduce((n, list) => n + keptFiles(list, next).skipped, 0)
+    if (next === 'code_similarity' && workspace === 'web') {
+      setWorkspace('one-to-many')
+    }
+    const setAside = [reference, candidates, batch, webFiles].reduce(
+      (n, list) => n + keptFiles(list, next).skipped,
+      0,
+    )
     setReference((list) => keptFiles(list, next).kept)
     setCandidates((list) => keptFiles(list, next).kept)
     setBatch((list) => keptFiles(list, next).kept)
+    setWebFiles((list) => keptFiles(list, next).kept)
     if (setAside > 0) {
       toast.show(`${setAside} incompatible ${setAside === 1 ? 'file' : 'files'} removed.`, 'error')
     }
   }
 
   const handleWorkspaceChange = (next: Workspace) => {
+    if (next === 'web' && webDisabledReason) return
     setWorkspace(next)
   }
 
   const runScan = () => {
     if (busy) return
+    if (workspace === 'web') {
+      if (blockedReason || webFiles.length === 0) return
+      setConsentOpen(true)
+      return
+    }
     if (state.status === 'ready' && state.meta.source === 'sample' && lastSamplePreset) {
       runSample(lastSamplePreset)
       return
@@ -127,6 +168,22 @@ function App() {
       { files, mode, threshold, algorithm, minMatchWords, excludedTerms, useDefaultExclusions },
       { layout: workspace, referenceName: reference[0]?.name },
     )
+  }
+
+  const confirmWebScan = () => {
+    setConsentOpen(false)
+    if (busy || webFiles.length === 0) return
+    setSelected(null)
+    setRunSignature(currentExclSig)
+    startWeb({
+      file: webFiles[0],
+      consent: true,
+      threshold,
+      minMatchWords,
+      maxQueries,
+      excludedTerms,
+      useDefaultExclusions,
+    })
   }
 
   const runSample = (preset: SamplePreset) => {
@@ -166,8 +223,10 @@ function App() {
     if (workspace === 'one-to-many') {
       setReference([])
       setCandidates([])
-    } else {
+    } else if (workspace === 'batch') {
       setBatch([])
+    } else {
+      setWebFiles([])
     }
   }
 
@@ -241,12 +300,13 @@ function App() {
                     id="workspace-mode"
                     label="Comparison mode"
                     size="sm"
-                    options={WORKSPACE_OPTIONS}
+                    options={workspaceOptions}
                     value={workspace}
                     onChange={handleWorkspaceChange}
                     disabled={busy}
                   />
                 </div>
+                {webDisabledReason && <p className="sidebar-mode-note">{webDisabledReason}</p>}
 
                 {workspace === 'one-to-many' ? (
                   <>
@@ -267,13 +327,22 @@ function App() {
                       disabled={busy}
                     />
                   </>
-                ) : (
+                ) : workspace === 'batch' ? (
                   <DropZone
                     label="Submissions"
                     files={batch}
                     onFilesChange={setBatch}
                     mode={mode}
                     disabled={busy}
+                  />
+                ) : (
+                  <DropZone
+                    label="Document to Search"
+                    files={webFiles}
+                    onFilesChange={setWebFiles}
+                    mode="text_similarity"
+                    maxFiles={1}
+                    disabled={busy || Boolean(webDisabledReason)}
                   />
                 )}
 
@@ -297,12 +366,15 @@ function App() {
               <section className="panel">
                 <ScanSettings
                   mode={mode}
+                  isWeb={workspace === 'web'}
                   algorithm={algorithm}
                   onAlgorithmChange={setAlgorithm}
                   threshold={threshold}
                   onThresholdChange={setThreshold}
                   minMatchWords={minMatchWords}
                   onMinMatchWordsChange={setMinMatchWords}
+                  maxQueries={maxQueries}
+                  onMaxQueriesChange={setMaxQueries}
                   excludedTerms={excludedTerms}
                   onExcludedTermsChange={setExcludedTerms}
                   useDefaultExclusions={useDefaultExclusions}
@@ -338,7 +410,19 @@ function App() {
       </main>
 
       <AnimatePresence>
-        {selected && result && model?.kind === 'ready' && (
+        {consentOpen && webFiles[0] && (
+          <WebConsentDialog
+            key="web-consent"
+            fileName={webFiles[0].name}
+            maxQueries={maxQueries}
+            onConfirm={confirmWebScan}
+            onCancel={() => setConsentOpen(false)}
+          />
+        )}
+      </AnimatePresence>
+
+      <AnimatePresence>
+        {selected && result && result.mode !== 'web_search' && model?.kind === 'ready' && (
           <ComparisonInspector
             key="inspector"
             scanId={result.scan_id}
