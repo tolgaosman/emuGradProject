@@ -13,6 +13,7 @@ export type ApiStatus =
       webSearchAvailable?: boolean
       webSearchDisabledReason?: 'auth_required' | 'missing_api_key' | null
       webMaxQueries?: number
+      webMaxFiles?: number
     }
   | { state: 'offline' }
 
@@ -34,6 +35,7 @@ export function useApiStatus(): { status: ApiStatus; retry: () => void } {
             webSearchAvailable: res.web_search_available,
             webSearchDisabledReason: res.web_search_disabled_reason,
             webMaxQueries: res.web_max_queries,
+            webMaxFiles: res.web_max_files,
           })
         }
       })

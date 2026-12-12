@@ -96,6 +96,7 @@ export async function getReport(scanId: string): Promise<CheckResponse> {
     similarity_indices: report.similarity_indices,
     source_breakdowns: report.source_breakdowns,
     web_search: report.web_search,
+    web_documents: report.web_documents,
     document_text: report.document_text,
     errors: [],
   }
@@ -265,7 +266,7 @@ export function runCheck(opts: CheckOptions): RunningCheck {
 }
 
 export interface WebCheckOptions {
-  file: File
+  files: readonly File[]
   consent: true
   threshold: number
   minMatchWords?: number
@@ -275,7 +276,7 @@ export interface WebCheckOptions {
   onProgress?: (fraction: number) => void
 }
 
-/** Upload one text document to `/api/check-web` after explicit user consent. */
+/** Upload text documents (one scan each searched on the web) to `/api/check-web` after explicit user consent. */
 export function runWebCheck(opts: WebCheckOptions): RunningCheck {
   const form = new FormData()
   form.append('consent', opts.consent ? 'true' : 'false')
@@ -288,7 +289,7 @@ export function runWebCheck(opts: WebCheckOptions): RunningCheck {
   if (opts.useDefaultExclusions !== undefined) {
     form.append('use_default_exclusions', String(opts.useDefaultExclusions))
   }
-  form.append('files', opts.file, opts.file.name)
+  for (const file of opts.files) form.append('files', file, file.name)
 
   const xhr = new XMLHttpRequest()
   const promise = new Promise<CheckResponse>((resolve, reject) => {

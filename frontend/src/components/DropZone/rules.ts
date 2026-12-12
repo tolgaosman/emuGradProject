@@ -29,13 +29,15 @@ interface ValidateOptions {
   mode: Mode
   existingCount: number
   maxFiles: number
+  /** Whether `.zip` archives expand into the batch. Defaults to `maxFiles > 1`. */
+  allowZip?: boolean
 }
 
 /** Split `candidates` into files the server will accept and the rest, with a
  * human-readable reason for each rejection. */
 export function validateFiles(
   candidates: readonly File[],
-  { mode, existingCount, maxFiles }: ValidateOptions,
+  { mode, existingCount, maxFiles, allowZip = maxFiles > 1 }: ValidateOptions,
 ): { accepted: File[]; rejections: FileRejection[] } {
   const extensions = MODE_EXTENSIONS[mode]
   const accepted: File[] = []
@@ -44,7 +46,7 @@ export function validateFiles(
 
   for (const file of candidates) {
     const ext = extensionOf(file.name)
-    const isBatchZip = ext === '.zip' && maxFiles > 1
+    const isBatchZip = ext === '.zip' && allowZip
     let reason: string | null = null
     if (!extensions.includes(ext) && !isBatchZip) {
       reason = `${ext || 'This format'} isn’t accepted in ${mode === 'text_similarity' ? 'Text' : 'Code'} mode`

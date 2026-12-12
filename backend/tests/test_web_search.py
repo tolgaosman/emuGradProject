@@ -315,6 +315,78 @@ def test_web_search_api_persist_reopen_pdf_and_delete(client, monkeypatch):
     assert client.get(f"/api/report/{scan_id}").status_code == 404
 
 
+def test_check_web_accepts_multiple_documents(client, monkeypatch):
+    monkeypatch.setenv("TAVILY_API_KEY", "tvly-test")
+    copied = (
+        "Plagiarism detection systems compare candidate documents against reference "
+        "corpora using lexical fingerprinting and structural syntax analysis."
+    )
+    original = (
+        "Gardening enthusiasts often rotate crops each season because depleted soil "
+        "yields weaker harvests and attracts persistent garden pests every summer."
+    )
+
+    def fake_query(q, _key):
+        if "plagiarism" not in q.lower():
+            return []
+        return [
+            {
+                "title": "Source",
+                "url": "https://journal.example.edu/p",
+                "snippet": copied[:60],
+                "text": copied,
+            }
+        ]
+
+    monkeypatch.setattr(web_search, "query_tavily", fake_query)
+
+    resp = client.post(
+        "/api/check-web",
+        data={
+            "consent": "true",
+            "threshold": "0.50",
+            "max_queries": "5",
+            "files": [
+                (io.BytesIO(copied.encode("utf-8")), "copied.txt"),
+                (io.BytesIO(original.encode("utf-8")), "original.txt"),
+            ],
+        },
+        content_type="multipart/form-data",
+    )
+    assert resp.status_code == 200
+    body = resp.get_json()
+    docs = {d["name"]: d for d in body["web_documents"]}
+    assert set(docs) == {"copied.txt", "original.txt"}
+    assert docs["copied.txt"]["web_search"]["overall_similarity"] == 1.0
+    assert docs["original.txt"]["web_search"]["overall_similarity"] == 0.0
+    assert body["document_text"] == copied
+    assert body["summary"]["flagged_count"] == 1
+
+    reopened = client.get(f"/api/report/{body['scan_id']}").get_json()
+    assert [d["name"] for d in reopened["web_documents"]] == ["copied.txt", "original.txt"]
+
+    pdf_resp = client.get(f"/api/report/{body['scan_id']}/report.pdf")
+    assert pdf_resp.status_code == 200
+    with pymupdf.open("pdf", pdf_resp.data) as doc:
+        pdf_text = "\n".join(str(page.get_text()) for page in doc)
+    assert "copied.txt" in pdf_text
+    assert "original.txt" in pdf_text
+
+
+def test_check_web_rejects_too_many_documents(client, monkeypatch):
+    monkeypatch.setenv("TAVILY_API_KEY", "tvly-test")
+    files = [
+        (io.BytesIO(b"some words here"), f"d{i}.txt") for i in range(web_search.WEB_MAX_FILES + 1)
+    ]
+    resp = client.post(
+        "/api/check-web",
+        data={"consent": "true", "files": files},
+        content_type="multipart/form-data",
+    )
+    assert resp.status_code == 400
+    assert resp.get_json()["code"] == "invalid_file_count"
+
+
 def test_optional_basic_auth_protects_api_when_configured(client, monkeypatch):
     monkeypatch.setenv("APP_USERNAME", "jury")
     monkeypatch.setenv("APP_PASSWORD", "demo-pass-123")

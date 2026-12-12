@@ -228,12 +228,13 @@ class ScanRepository:
         excluded_terms: list[str] | None = None,
         use_default_exclusions: bool = True,
         web_search: dict | None = None,
+        web_documents: list[dict] | None = None,
     ) -> None:
         """Persist raw text + language per file, for the pair-comparison view.
 
         `texts` is `{name: {"raw": str, "language": str}}`. The scan's
         `min_match_words`, `source_breakdowns`, exclusion settings, and
-        optional `web_search` report ride along so reopened reports match how
+        optional `web_search` / `web_documents` reports ride along so reopened reports match how
         the scan ran.
         """
         os.makedirs(self.json_dir, exist_ok=True)
@@ -246,6 +247,8 @@ class ScanRepository:
         }
         if web_search is not None:
             payload["web_search"] = web_search
+        if web_documents is not None:
+            payload["web_documents"] = web_documents
         with open(self._texts_path(scan_uuid), "w", encoding="utf-8") as f:
             json.dump(payload, f)
 

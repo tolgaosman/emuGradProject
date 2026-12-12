@@ -5,14 +5,14 @@ import { EASE_OUT, spring } from '../lib/motion'
 import { AlertIcon, CloseIcon } from './icons'
 
 interface WebConsentDialogProps {
-  fileName: string
+  fileNames: readonly string[]
   maxQueries: number
   onConfirm: () => void
   onCancel: () => void
 }
 
 /** Explicit per-scan confirmation before sending document excerpts to Tavily. */
-export function WebConsentDialog({ fileName, maxQueries, onConfirm, onCancel }: WebConsentDialogProps) {
+export function WebConsentDialog({ fileNames, maxQueries, onConfirm, onCancel }: WebConsentDialogProps) {
   const dialogRef = useRef<HTMLDivElement>(null)
   useFocusTrap(dialogRef, true, onCancel)
 
@@ -58,7 +58,14 @@ export function WebConsentDialog({ fileName, maxQueries, onConfirm, onCancel }: 
           </p>
           <p className="consent-detail">
             Up to <strong className="num">{maxQueries}</strong> distinctive sentences extracted from{' '}
-            <strong className="truncate">{fileName}</strong> will be queried via Tavily Search API. Your full file is
+            {fileNames.length === 1 ? (
+              <strong className="truncate">{fileNames[0]}</strong>
+            ) : (
+              <>
+                each of <strong className="num">{fileNames.length}</strong> documents
+              </>
+            )}{' '}
+            will be queried via Tavily Search API. Your full file is
             never uploaded to external servers, and offline modes (One vs many, Batch) remain completely local.
           </p>
         </div>

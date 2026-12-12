@@ -18,6 +18,7 @@ interface DropZoneProps {
   onFilesChange: (files: File[]) => void
   mode: Mode
   maxFiles?: number
+  allowZip?: boolean
   disabled?: boolean
 }
 
@@ -73,6 +74,7 @@ export function DropZone({
   onFilesChange,
   mode,
   maxFiles = MAX_FILES,
+  allowZip = true,
   disabled,
 }: DropZoneProps) {
   const [tab, setTab] = useState<Tab>('upload')
@@ -84,7 +86,8 @@ export function DropZone({
   const uid = useId()
   const single = maxFiles === 1
   const extensions = MODE_EXTENSIONS[mode]
-  const acceptAttr = single ? extensions.join(',') : [...extensions, '.zip'].join(',')
+  const zip = allowZip && !single
+  const acceptAttr = zip ? [...extensions, '.zip'].join(',') : extensions.join(',')
   const totalBytes = files.reduce((sum, f) => sum + f.size, 0)
 
   useEffect(() => {
@@ -110,6 +113,7 @@ export function DropZone({
       mode,
       existingCount: files.length,
       maxFiles,
+      allowZip,
     })
     setRejections(rejected)
     if (accepted.length) onFilesChange([...files, ...accepted])
@@ -209,11 +213,11 @@ export function DropZone({
             </motion.span>
             <span className="dropzone-text">
               <span className="dropzone-primary">
-                {dragging ? 'Drop here' : single ? 'Drop file or browse' : 'Drop files, folder, or .zip'}
+                {dragging ? 'Drop here' : single ? 'Drop file or browse' : zip ? 'Drop files, folder, or .zip' : 'Drop files or browse'}
               </span>
               <span className="dropzone-secondary">
                 {extensions.join(' ')}
-                {single ? '' : ' .zip'}
+                {zip ? ' .zip' : ''}
               </span>
             </span>
             <input

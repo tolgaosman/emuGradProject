@@ -25,6 +25,7 @@ import { stem } from './lib/format'
 
 const DEFAULT_THRESHOLD = 0.7
 const DEFAULT_WEB_MAX_QUERIES = 20
+const DEFAULT_WEB_MAX_FILES = 5
 
 const EXPORT_NAMES: Record<ExportKind, string> = {
   pdf: 'Similarity Report.pdf',
@@ -57,6 +58,8 @@ function App() {
   const { status: apiStatus, retry: retryStatus } = useApiStatus()
   const toast = useToast()
 
+  const webMaxFiles = (apiStatus.state === 'online' && apiStatus.webMaxFiles) || DEFAULT_WEB_MAX_FILES
+
   const webDisabledReason =
     mode === 'code_similarity'
       ? 'Web Search is only available in Text mode (.txt, .pdf, .docx).'
@@ -86,7 +89,7 @@ function App() {
     if (apiStatus.state === 'offline') return 'Server unreachable'
     if (workspace === 'web') {
       if (webDisabledReason) return mode === 'code_similarity' ? 'Text mode only' : 'API key missing'
-      return webFiles.length === 0 ? 'Add 1 text document' : null
+      return webFiles.length === 0 ? 'Add a text document' : null
     }
     if (workspace === 'batch') {
       return batch.length < 2 && !hasZipInBatch ? 'Add at least 2 files' : null
@@ -176,7 +179,7 @@ function App() {
     setSelected(null)
     setRunSignature(currentExclSig)
     startWeb({
-      file: webFiles[0],
+      files: webFiles,
       consent: true,
       threshold,
       minMatchWords,
@@ -341,7 +344,8 @@ function App() {
                     files={webFiles}
                     onFilesChange={setWebFiles}
                     mode="text_similarity"
-                    maxFiles={1}
+                    maxFiles={webMaxFiles}
+                    allowZip={false}
                     disabled={busy || Boolean(webDisabledReason)}
                   />
                 )}
@@ -410,10 +414,10 @@ function App() {
       </main>
 
       <AnimatePresence>
-        {consentOpen && webFiles[0] && (
+        {consentOpen && webFiles.length > 0 && (
           <WebConsentDialog
             key="web-consent"
-            fileName={webFiles[0].name}
+            fileNames={webFiles.map((f) => f.name)}
             maxQueries={maxQueries}
             onConfirm={confirmWebScan}
             onCancel={() => setConsentOpen(false)}

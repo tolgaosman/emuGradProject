@@ -1489,3 +1489,58 @@
 .web-doc-wrap .doc-pane {
   max-height: 640px;
 }
+
+.web-doc-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.web-doc-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  max-width: 260px;
+  padding: 6px 10px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--text-2);
+  font-size: 12.5px;
+  cursor: pointer;
+  transition:
+    background-color var(--duration-fast) var(--ease-out),
+    border-color var(--duration-fast) var(--ease-out);
+}
+
+.web-doc-tab:hover {
+  background: var(--surface-2);
+}
+
+.web-doc-tab[data-active='true'] {
+  border-color: var(--border-strong);
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+.web-doc-tab:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.web-doc-tab-name {
+  min-width: 0;
+}
+
+.web-doc-tab-score {
+  flex-shrink: 0;
+  font-weight: 600;
+}
+
+.web-doc-tab-score[data-band='veryhigh'] {
+  color: var(--risk-veryhigh);
+}
+
+.web-doc-tab-score[data-band='high'] {
+  color: var(--risk-high);
+}

@@ -29,7 +29,10 @@ DEFAULT_MAX_QUERIES = 20
 MIN_MAX_QUERIES = 1
 MAX_MAX_QUERIES = 30
 DEFAULT_TIMEOUT_S = 15.0
-#: Total wall-clock budget for one web scan — strictly below gunicorn's 120 s timeout.
+#: Documents per web scan; each is searched sequentially with its own time budget.
+WEB_MAX_FILES = 5
+#: Wall-clock budget per document; a scan runs up to `WEB_MAX_FILES` of them sequentially,
+#: so gunicorn's worker timeout (Dockerfile) must stay above `WEB_MAX_FILES * budget`.
 DEFAULT_TOTAL_BUDGET_S = 90.0
 #: Bounded concurrency for Tavily queries to stay well within rate limits.
 MAX_CONCURRENCY = 4

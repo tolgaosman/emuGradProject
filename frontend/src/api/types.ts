@@ -20,6 +20,7 @@ export interface StatusResponse {
   web_search_available?: boolean
   web_search_disabled_reason?: 'auth_required' | 'missing_api_key' | null
   web_max_queries?: number
+  web_max_files?: number
 }
 
 export interface SimilarityPair {
@@ -46,6 +47,12 @@ export interface WebPassage {
   start: number
   end: number
   source_numbers: number[]
+}
+
+export interface WebDocument {
+  name: string
+  document_text: string
+  web_search: WebSearchData
 }
 
 export interface WebSearchData {
@@ -110,6 +117,7 @@ export interface CheckResponse {
   files?: ScanFileInfo[]
   duration_s?: number
   web_search?: WebSearchData | null
+  web_documents?: WebDocument[]
   document_text?: string
 }
 
@@ -159,6 +167,7 @@ export interface ReportResponse {
   source_breakdowns: Record<string, SourceContribution[]>
   comparison_available: boolean
   web_search?: WebSearchData | null
+  web_documents?: WebDocument[]
   document_text?: string
 }
 

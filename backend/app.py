@@ -36,6 +36,7 @@ from src.reporter import (
 from src.repository import ScanRepository
 from src.similarity_index import DEFAULT_MIN_MATCH_WORDS, filter_by_word_count, pair_score
 from src.web_search import (
+    WEB_MAX_FILES,
     WebSearchError,
     default_max_queries,
     is_public_deploy,
@@ -753,8 +754,12 @@ def api_check_web():
     uploads = request.files.getlist("files") or (
         [request.files["file"]] if "file" in request.files else []
     )
-    if len(uploads) != 1:
-        raise _reject("Web Search requires exactly 1 text document.", "invalid_file_count", 400)
+    if not 1 <= len(uploads) <= WEB_MAX_FILES:
+        raise _reject(
+            f"Web Search accepts 1 to {WEB_MAX_FILES} text documents per scan.",
+            "invalid_file_count",
+            400,
+        )
 
     params = _validate_params(
         "text_similarity",
@@ -774,15 +779,17 @@ def api_check_web():
         if not 1 <= max_queries <= 30:
             raise _reject("max_queries must be between 1 and 30.", "invalid_max_queries", 400)
 
-    upload = uploads[0]
-    display = _display_name(upload.filename)
-    ext = os.path.splitext(display)[1].lower()
-    if not display or not is_allowed_for_mode(ext, "text_similarity"):
-        raise _reject(
-            "Web Search supports text documents only (.txt, .pdf, .docx).",
-            "unsupported_file_type",
-            400,
-        )
+    names = [_display_name(u.filename) for u in uploads]
+    for display in names:
+        ext = os.path.splitext(display)[1].lower()
+        if not display or not is_allowed_for_mode(ext, "text_similarity"):
+            raise _reject(
+                "Web Search supports text documents only (.txt, .pdf, .docx).",
+                "unsupported_file_type",
+                400,
+            )
+    if len(set(names)) != len(names):
+        raise _reject("Each document needs a unique file name.", "duplicate_file_name", 400)
 
     scan_uuid = str(uuid.uuid4())
     started = time.perf_counter()
@@ -790,7 +797,7 @@ def api_check_web():
         "SCAN_START",
         scan_uuid=scan_uuid,
         payload={
-            "files": [display],
+            "files": names,
             "mode": "web_search",
             "threshold": params.threshold,
             "consent": True,
@@ -798,52 +805,72 @@ def api_check_web():
     )
 
     preprocessor = _preprocessor_for(params.excluded_terms, params.use_default_exclusions)
+    texts: dict[str, dict] = {}
+    files_meta: list[dict] = []
+    file_infos: list[dict] = []
     with tempfile.TemporaryDirectory(prefix="plagcheck_web_") as sandbox:
-        staged_path = os.path.join(sandbox, f"web_0{ext}")
-        upload.save(staged_path)
-        size_bytes = os.path.getsize(staged_path)
+        for index, (upload, display) in enumerate(zip(uploads, names, strict=True)):
+            ext = os.path.splitext(display)[1].lower()
+            staged_path = os.path.join(sandbox, f"web_{index}{ext}")
+            upload.save(staged_path)
+            size_bytes = os.path.getsize(staged_path)
+            try:
+                raw_text = FileLoader().load(staged_path, mode="text_similarity")
+            except FileLoadError as exc:
+                audit.log(
+                    "FILE_REJECTED",
+                    scan_uuid=scan_uuid,
+                    payload={"file": display, "error": str(exc)},
+                )
+                raise ApiError(str(exc), "file_load_error", 400) from None
+            texts[display] = {"raw": raw_text, "language": "text"}
+            files_meta.append({
+                "file_name": display,
+                "file_size_bytes": size_bytes,
+                "file_format": ext.lstrip(".").lower(),
+            })
+            file_infos.append({
+                "name": display,
+                "index": index,
+                "language": "text",
+                "size_bytes": size_bytes,
+                "word_count": len(_WORD_RE.findall(raw_text)),
+            })
+
+    web_results: dict[str, dict] = {}
+    errors: list[dict] = []
+    for display in names:
         try:
-            raw_text = FileLoader().load(staged_path, mode="text_similarity")
-        except FileLoadError as exc:
-            audit.log(
-                "FILE_REJECTED",
-                scan_uuid=scan_uuid,
-                payload={"file": display, "error": str(exc)},
+            web_results[display] = run_web_search(
+                texts[display]["raw"],
+                preprocessor,
+                min_match_words=params.min_match_words,
+                max_queries=max_queries,
             )
-            raise ApiError(str(exc), "file_load_error", 400) from None
+        except WebSearchError as exc:
+            if not web_results:
+                raise
+            errors.extend(
+                {"file": name, "error": str(exc), "code": exc.code}
+                for name in names
+                if name not in web_results
+            )
+            break
 
-    web_data = run_web_search(
-        raw_text,
-        preprocessor,
-        min_match_words=params.min_match_words,
-        max_queries=max_queries,
-    )
-    overall = float(web_data["overall_similarity"])
-
+    done = [name for name in names if name in web_results]
+    indices = {name: float(web_results[name]["overall_similarity"]) for name in done}
     scan_result = ScanResult(
         mode="web_search",
-        names=[display],
+        names=done,
         algorithm="auto",
-        matrix=ComparisonMatrix([display]),
-        similarity_indices={display: overall},
-        source_breakdowns={display: []},
+        matrix=ComparisonMatrix(done),
+        similarity_indices=indices,
+        source_breakdowns={name: [] for name in done},
     )
-    files_meta = [
-        {
-            "file_name": display,
-            "file_size_bytes": size_bytes,
-            "file_format": ext.lstrip(".").lower(),
-        }
-    ]
-    file_infos = [
-        {
-            "name": display,
-            "index": 0,
-            "language": "text",
-            "size_bytes": size_bytes,
-            "word_count": len(_WORD_RE.findall(raw_text)),
-        }
-    ]
+    files_meta = [m for m in files_meta if m["file_name"] in web_results]
+    file_infos = [i for i in file_infos if i["name"] in web_results]
+    web_documents = [{"name": name, "web_search": web_results[name]} for name in done]
+    first = done[0]
 
     try:
         repository.save_scan(
@@ -856,11 +883,12 @@ def api_check_web():
         )
         repository.save_texts(
             scan_uuid,
-            {display: {"raw": raw_text, "language": "text"}},
+            {name: texts[name] for name in done},
             params.min_match_words,
             excluded_terms=list(params.excluded_terms),
             use_default_exclusions=params.use_default_exclusions,
-            web_search=web_data,
+            web_search=web_results[first],
+            web_documents=web_documents,
         )
     except OSError:
         logger.exception("Failed to persist web search scan %s", scan_uuid)
@@ -868,42 +896,84 @@ def api_check_web():
             "The scan completed, but its report could not be saved.", "storage_error", 500
         ) from None
 
+    top = max(indices.values())
     audit.log(
         "SCAN_COMPLETE",
         scan_uuid=scan_uuid,
         payload={
-            "files": [display],
+            "files": done,
             "mode": "web_search",
             "threshold": params.threshold,
-            "overall_similarity": overall,
-            "source_count": len(web_data["sources"]),
-            "queries_used": web_data["queries_used"],
+            "max_similarity": top,
+            "source_count": sum(len(w["sources"]) for w in web_results.values()),
+            "queries_used": sum(w["queries_used"] for w in web_results.values()),
         },
     )
 
+    identity = [[1.0 if i == j else 0.0 for j in range(len(done))] for i in range(len(done))]
     return jsonify({
         "scan_id": scan_uuid,
         "mode": "web_search",
         "algorithm": "auto",
         "threshold": params.threshold,
         "min_match_words": params.min_match_words,
-        "matrix": {"names": [display], "scores": [[1.0]]},
+        "matrix": {"names": done, "scores": identity},
         "pairs": [],
         "flagged": [],
         "summary": {
             "pair_count": 0,
-            "flagged_count": 1 if overall >= params.threshold else 0,
-            "max_score": overall,
-            "mean_score": overall,
+            "flagged_count": sum(1 for v in indices.values() if v >= params.threshold),
+            "max_score": top,
+            "mean_score": sum(indices.values()) / len(indices),
         },
         "files": file_infos,
         "duration_s": round(time.perf_counter() - started, 3),
-        "similarity_indices": {display: overall},
-        "source_breakdowns": {display: []},
-        "web_search": web_data,
-        "document_text": raw_text,
-        "errors": [],
+        "similarity_indices": indices,
+        "source_breakdowns": {name: [] for name in done},
+        "web_search": web_results[first],
+        "document_text": texts[first]["raw"],
+        "web_documents": _web_documents_payload(web_documents, texts),
+        "errors": errors,
     })
+
+
+def _merge_pdfs(parts: list[bytes]) -> bytes:
+    """Concatenate PDF documents in order (single part is returned untouched)."""
+    if len(parts) == 1:
+        return parts[0]
+    import fitz
+
+    merged = fitz.open()
+    for part in parts:
+        with fitz.open(stream=part, filetype="pdf") as doc:
+            merged.insert_pdf(doc)
+    out = merged.tobytes(garbage=3, deflate=True)
+    merged.close()
+    return out
+
+
+def _sidecar_web_documents(sidecar: dict | None) -> list[dict]:
+    """Stored per-document web results, tolerating pre-multi-file single-document scans."""
+    sidecar = sidecar or {}
+    stored = sidecar.get("web_documents")
+    if stored:
+        return stored
+    names = list(sidecar.get("files") or {})
+    if names and sidecar.get("web_search"):
+        return [{"name": names[0], "web_search": sidecar["web_search"]}]
+    return []
+
+
+def _web_documents_payload(web_documents: list[dict], texts: dict) -> list[dict]:
+    """Per-document web results with their text, in scan order."""
+    return [
+        {
+            "name": doc["name"],
+            "document_text": texts[doc["name"]].get("raw", ""),
+            "web_search": doc["web_search"],
+        }
+        for doc in web_documents
+    ]
 
 
 # -- Metadata endpoints ----------------------------------------------------------
@@ -922,6 +992,7 @@ def api_status():
         "web_search_available": is_web_search_configured(),
         "web_search_disabled_reason": web_search_unavailable_reason(),
         "web_max_queries": default_max_queries(),
+        "web_max_files": WEB_MAX_FILES,
     })
 
 
@@ -1037,6 +1108,9 @@ def api_report(scan_uuid):
         files_map = sidecar.get("files") or {}
         if matrix.names and matrix.names[0] in files_map:
             payload["document_text"] = files_map[matrix.names[0]].get("raw", "")
+        payload["web_documents"] = _web_documents_payload(
+            _sidecar_web_documents(sidecar), files_map
+        )
     return jsonify(payload)
 
 
@@ -1257,19 +1331,23 @@ def api_report_pdf(scan_uuid):
     sidecar = repository.load_sidecar(scan_uuid)
     mode = record.get("mode") or record.get("algorithm")
     if mode == "web_search":
-        web_data = (sidecar or {}).get("web_search") or {}
-        files_list = record.get("files") or []
-        file_name = files_list[0]["file_name"] if files_list else "document.txt"
-        doc_text = ((sidecar or {}).get("files") or {}).get(file_name, {}).get("raw", "")
-        pdf = reporter.web_pdf_bytes(
-            file_name,
-            doc_text,
-            web_data,
-            threshold=record.get("threshold", DEFAULT_THRESHOLD),
-            created_at=record.get("timestamp") or record.get("created_at"),
-        )
+        files_map = (sidecar or {}).get("files") or {}
+        parts = [
+            reporter.web_pdf_bytes(
+                doc["name"],
+                files_map.get(doc["name"], {}).get("raw", ""),
+                doc["web_search"],
+                threshold=record.get("threshold", DEFAULT_THRESHOLD),
+                created_at=record.get("timestamp") or record.get("created_at"),
+            )
+            for doc in _sidecar_web_documents(sidecar)
+        ]
+        if not parts:
+            raise ApiError("Report not found.", "not_found", 404)
         return _attachment(
-            pdf, "application/pdf", _export_name(record, "Web Similarity Report", "pdf")
+            _merge_pdfs(parts),
+            "application/pdf",
+            _export_name(record, "Web Similarity Report", "pdf"),
         )
     texts = sidecar.get("files") if sidecar else None
     min_match_words = record.get("min_match_words")

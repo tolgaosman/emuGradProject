@@ -31,5 +31,5 @@ EXPOSE 4002
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
   CMD python -c "import os, urllib.request; p = os.environ.get('PORT', '4002'); urllib.request.urlopen(f'http://127.0.0.1:{p}/api/status', timeout=4)"
 
-CMD ["sh", "-c", "gunicorn --preload --chdir /app/backend --bind 0.0.0.0:${PORT:-4002} --workers 2 --threads 4 --timeout 120 app:app"]
+CMD ["sh", "-c", "gunicorn --preload --chdir /app/backend --bind 0.0.0.0:${PORT:-4002} --workers 2 --threads 4 --timeout 600 app:app"]
 
