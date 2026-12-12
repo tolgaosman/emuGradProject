@@ -239,7 +239,6 @@ without a database or network connection.
 
 ```
 emuGradProject/
-├── documents/                  # project report, proposal, screenshots
 ├── frontend/                   # React + TypeScript web UI (Vite)
 │   └── src/
 │       ├── api/                 # HTTP client + response types

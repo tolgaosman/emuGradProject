@@ -43,3 +43,6 @@ frontend/playwright-report/
 .claude/
 .cursorrules
 CLAUDE.md
+
+# submission package
+submission/
