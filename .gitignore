@@ -37,3 +37,9 @@ Thumbs.db
 # Playwright artefacts
 frontend/test-results/
 frontend/playwright-report/
+
+# local tooling
+.agents/
+.claude/
+.cursorrules
+CLAUDE.md

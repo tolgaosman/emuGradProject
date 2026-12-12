@@ -5,6 +5,7 @@ import './styles/base.css'
 import './styles/layout.css'
 import './styles/controls.css'
 import './styles/results.css'
+import './styles/web-search.css'
 import './styles/overlays.css'
 
 import { MotionConfig } from 'motion/react'

@@ -176,19 +176,17 @@ function WebDocumentResult({ doc, minMatchWords }: { doc: WebDocument; minMatchW
 
   return (
     <>
-    {(
-      <div className="notice web-sample-notice" role="status">
-        <span>
-          Searched{' '}
-          <strong className="num">
-            {web.queries_completed ?? web.queries_used}
-            {web.partial ? `/${web.queries_used}` : ''}
-          </strong>{' '}
-          of <strong className="num">{web.candidate_sentences_total}</strong> distinctive sentences. This percentage
-          reflects only sources found via the sampled queries — actual web similarity may be higher.
-        </span>
-      </div>
-    )}
+    <div className="notice web-sample-notice" role="status">
+      <span>
+        Searched{' '}
+        <strong className="num">
+          {web.queries_completed ?? web.queries_used}
+          {web.partial ? `/${web.queries_used}` : ''}
+        </strong>{' '}
+        of <strong className="num">{web.candidate_sentences_total}</strong> distinctive sentences. This percentage
+        reflects only sources found via the sampled queries — actual web similarity may be higher.
+      </span>
+    </div>
 
     {web.partial && (
       <div className="notice notice-danger" role="alert">

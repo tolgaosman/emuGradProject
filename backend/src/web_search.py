@@ -1,6 +1,6 @@
 """web_search.py — Isolated Tavily-backed Web Search similarity module.
 
-Deliberate, bounded exception to the offline-only rule (see CLAUDE.md):
+Deliberate, bounded exception to the offline-only rule:
 only invoked from `POST /api/check-web` after explicit per-scan user consent
 and only ever contacts `https://api.tavily.com/search`. Arbitrary URLs
 returned by Tavily are never fetched from this server.

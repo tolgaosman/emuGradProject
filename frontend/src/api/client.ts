@@ -204,37 +204,38 @@ export class AbortedError extends Error {
   }
 }
 
-/** Upload files and run a scan. Uses XHR (not fetch) so upload progress can
- * be reported to the caller for the progress bar. */
-export function runCheck(opts: CheckOptions): RunningCheck {
-  const {
-    files,
-    mode,
-    threshold,
-    algorithm,
-    minMatchWords,
-    excludedTerms,
-    useDefaultExclusions,
-    onProgress,
-  } = opts
-
-  const form = new FormData()
-  form.append('mode', mode)
-  form.append('threshold', String(threshold))
-  if (algorithm !== undefined) form.append('algorithm', algorithm)
-  if (minMatchWords !== undefined) form.append('min_match_words', String(minMatchWords))
-  if (excludedTerms && excludedTerms.length > 0) {
-    form.append('excluded_terms', excludedTerms.join(','))
+/** Append shared scan parameters and uploaded files to a multipart FormData. */
+function appendScanFields(
+  form: FormData,
+  opts: {
+    files: readonly File[]
+    threshold: number
+    minMatchWords?: number
+    excludedTerms?: readonly string[]
+    useDefaultExclusions?: boolean
+  },
+): void {
+  form.append('threshold', String(opts.threshold))
+  if (opts.minMatchWords !== undefined) form.append('min_match_words', String(opts.minMatchWords))
+  if (opts.excludedTerms && opts.excludedTerms.length > 0) {
+    form.append('excluded_terms', opts.excludedTerms.join(','))
   }
-  if (useDefaultExclusions !== undefined) {
-    form.append('use_default_exclusions', String(useDefaultExclusions))
+  if (opts.useDefaultExclusions !== undefined) {
+    form.append('use_default_exclusions', String(opts.useDefaultExclusions))
   }
-  for (const file of files) form.append('files', file, file.name)
+  for (const file of opts.files) form.append('files', file, file.name)
+}
 
+/** POST a multipart form via XHR so upload progress can drive the progress bar. */
+function postFormWithProgress(
+  path: string,
+  form: FormData,
+  fallbackError: string,
+  onProgress?: (fraction: number) => void,
+): RunningCheck {
   const xhr = new XMLHttpRequest()
-
   const promise = new Promise<CheckResponse>((resolve, reject) => {
-    xhr.open('POST', `${API_BASE}/api/check`)
+    xhr.open('POST', `${API_BASE}${path}`)
 
     xhr.upload.onprogress = (e) => {
       if (e.lengthComputable && onProgress) onProgress(e.loaded / e.total)
@@ -253,7 +254,7 @@ export function runCheck(opts: CheckOptions): RunningCheck {
       } else if (isErrorBody(body)) {
         reject(new ApiError(body))
       } else {
-        reject(new Error(`Scan failed (HTTP ${xhr.status}).`))
+        reject(new Error(`${fallbackError} (HTTP ${xhr.status}).`))
       }
     }
 
@@ -263,6 +264,16 @@ export function runCheck(opts: CheckOptions): RunningCheck {
   })
 
   return { promise, abort: () => xhr.abort() }
+}
+
+/** Upload files and run a scan. Uses XHR (not fetch) so upload progress can
+ * be reported to the caller for the progress bar. */
+export function runCheck(opts: CheckOptions): RunningCheck {
+  const form = new FormData()
+  form.append('mode', opts.mode)
+  if (opts.algorithm !== undefined) form.append('algorithm', opts.algorithm)
+  appendScanFields(form, opts)
+  return postFormWithProgress('/api/check', form, 'Scan failed', opts.onProgress)
 }
 
 export interface WebCheckOptions {
@@ -280,46 +291,7 @@ export interface WebCheckOptions {
 export function runWebCheck(opts: WebCheckOptions): RunningCheck {
   const form = new FormData()
   form.append('consent', opts.consent ? 'true' : 'false')
-  form.append('threshold', String(opts.threshold))
-  if (opts.minMatchWords !== undefined) form.append('min_match_words', String(opts.minMatchWords))
   if (opts.maxQueries !== undefined) form.append('max_queries', String(opts.maxQueries))
-  if (opts.excludedTerms && opts.excludedTerms.length > 0) {
-    form.append('excluded_terms', opts.excludedTerms.join(','))
-  }
-  if (opts.useDefaultExclusions !== undefined) {
-    form.append('use_default_exclusions', String(opts.useDefaultExclusions))
-  }
-  for (const file of opts.files) form.append('files', file, file.name)
-
-  const xhr = new XMLHttpRequest()
-  const promise = new Promise<CheckResponse>((resolve, reject) => {
-    xhr.open('POST', `${API_BASE}/api/check-web`)
-
-    xhr.upload.onprogress = (e) => {
-      if (e.lengthComputable && opts.onProgress) opts.onProgress(e.loaded / e.total)
-    }
-
-    xhr.onload = () => {
-      let body: unknown
-      try {
-        body = JSON.parse(xhr.responseText)
-      } catch {
-        reject(new Error(`The server answered with an unexpected response (HTTP ${xhr.status}).`))
-        return
-      }
-      if (xhr.status >= 200 && xhr.status < 300) {
-        resolve(body as CheckResponse)
-      } else if (isErrorBody(body)) {
-        reject(new ApiError(body))
-      } else {
-        reject(new Error(`Web scan failed (HTTP ${xhr.status}).`))
-      }
-    }
-
-    xhr.onabort = () => reject(new AbortedError())
-    xhr.onerror = () => reject(new NetworkError())
-    xhr.send(form)
-  })
-
-  return { promise, abort: () => xhr.abort() }
+  appendScanFields(form, opts)
+  return postFormWithProgress('/api/check-web', form, 'Web scan failed', opts.onProgress)
 }

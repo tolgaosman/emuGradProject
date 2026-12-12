@@ -1,0 +1,278 @@
+"""test_web_search_coverage.py — Edge cases of the Web Search helpers.
+
+Complements `test_web_search.py`: environment parsing, query selection,
+Tavily response sanitization, de-duplication and failure handling. No test
+here touches the network; `urlopen` is always replaced.
+"""
+import io
+import json
+import urllib.error
+
+import pytest
+
+from src import web_search
+from src.preprocessor import Preprocessor
+
+
+@pytest.fixture
+def pre():
+    return Preprocessor(exclusions_path="__no_such_file__")
+
+
+class _FakeResponse(io.BytesIO):
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        return False
+
+
+def _respond(monkeypatch, body):
+    raw = body if isinstance(body, bytes) else json.dumps(body).encode("utf-8")
+    monkeypatch.setattr(
+        web_search.urllib.request, "urlopen", lambda *_a, **_k: _FakeResponse(raw)
+    )
+
+
+def _raise(monkeypatch, exc):
+    def boom(*_a, **_k):
+        raise exc
+
+    monkeypatch.setattr(web_search.urllib.request, "urlopen", boom)
+
+
+# -- Environment parsing -----------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [("7", 7), ("0", 1), ("999", 30), ("many", web_search.DEFAULT_MAX_QUERIES)],
+)
+def test_default_max_queries_is_clamped(monkeypatch, raw, expected):
+    monkeypatch.setenv("WEB_SEARCH_MAX_QUERIES", raw)
+    assert web_search.default_max_queries() == expected
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [("40", 40.0), ("1", 5.0), ("500", 105.0), ("soon", web_search.DEFAULT_TOTAL_BUDGET_S)],
+)
+def test_default_total_budget_is_clamped(monkeypatch, raw, expected):
+    monkeypatch.setenv("WEB_SEARCH_BUDGET_S", raw)
+    assert web_search.default_total_budget_s() == expected
+
+
+def test_sanitize_http_url_rejects_unusable_values():
+    assert web_search.sanitize_http_url(None) is None
+    assert web_search.sanitize_http_url("   ") is None
+    assert web_search.sanitize_http_url("http://[bad") is None
+    assert web_search.sanitize_http_url("https://") is None
+    assert web_search.sanitize_http_url("https://a.example/\x00x") == "https://a.example/x"
+
+
+def test_clean_text_truncates_and_strips_control_characters():
+    assert web_search._clean_text(None) == ""
+    assert web_search._clean_text(42) == ""  # type: ignore[arg-type]
+    assert web_search._clean_text("a\x00b") == "a b"
+    assert web_search._clean_text("x" * 50, limit=10).endswith("…")
+
+
+# -- Query selection ---------------------------------------------------------
+
+
+def _sentences(count: int) -> str:
+    return " ".join(
+        f"Sentence number {i} discusses unique topic{i} alongside remarkable subject{i} "
+        f"research material{i}."
+        for i in range(count)
+    )
+
+
+def test_selection_samples_evenly_when_candidates_exceed_budget(pre):
+    queries, total, ratio = web_search.select_distinctive_queries(
+        _sentences(12), pre, max_queries=4, min_match_words=8
+    )
+    assert total == 12
+    assert len(queries) == 4
+    assert queries == sorted(queries, key=lambda q: int(q.split()[2]))
+    assert 0.0 < ratio <= 1.0
+
+
+def test_selection_drops_duplicates_and_short_sentences(pre):
+    text = "Too short. " + "The same distinctive research sentence appears twice here today. " * 2
+    queries, total, _ = web_search.select_distinctive_queries(text, pre, min_match_words=8)
+    assert total == 1
+    assert len(queries) == 1
+
+
+def test_selection_falls_back_to_whole_text_without_sentences(pre):
+    queries, total, ratio = web_search.select_distinctive_queries("tiny text", pre)
+    assert queries == ["tiny text"]
+    assert total == 1
+    assert ratio == 1.0
+
+
+def test_selection_of_blank_text_returns_nothing(pre):
+    assert web_search.select_distinctive_queries("   ", pre) == ([], 0, 0.0)
+
+
+def test_query_trimming_limits_words_and_characters():
+    assert len(web_search._trim_query("word " * 100).split()) == web_search._MAX_QUERY_WORDS
+    long_words = " ".join(["x" * 30] * 20)
+    assert len(web_search._trim_query(long_words)) <= web_search._MAX_QUERY_CHARS
+
+
+# -- Tavily transport --------------------------------------------------------
+
+
+def _http_error(code):
+    return urllib.error.HTTPError("https://api.tavily.com/search", code, "err", {}, None)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("code", "expected"),
+    [
+        (401, "web_search_auth_error"),
+        (403, "web_search_auth_error"),
+        (429, "web_search_quota_exceeded"),
+        (500, "web_search_upstream_error"),
+    ],
+)
+def test_query_tavily_maps_http_errors(monkeypatch, code, expected):
+    _raise(monkeypatch, _http_error(code))
+    with pytest.raises(web_search.WebSearchError) as info:
+        web_search.query_tavily("q", "key")
+    assert info.value.code == expected
+
+
+@pytest.mark.parametrize(
+    ("exc", "expected"),
+    [
+        (TimeoutError(), "web_search_timeout"),
+        (urllib.error.URLError(TimeoutError()), "web_search_timeout"),
+        (urllib.error.URLError("dns"), "web_search_offline"),
+        (ConnectionResetError(), "web_search_offline"),
+    ],
+)
+def test_query_tavily_maps_transport_errors(monkeypatch, exc, expected):
+    _raise(monkeypatch, exc)
+    with pytest.raises(web_search.WebSearchError) as info:
+        web_search.query_tavily("q", "key")
+    assert info.value.code == expected
+
+
+def test_query_tavily_rejects_malformed_json(monkeypatch):
+    _respond(monkeypatch, b"<html>not json</html>")
+    with pytest.raises(web_search.WebSearchError) as info:
+        web_search.query_tavily("q", "key")
+    assert info.value.code == "web_search_upstream_error"
+
+
+def test_query_tavily_ignores_unexpected_result_shapes(monkeypatch):
+    _respond(monkeypatch, {"results": "nope"})
+    assert web_search.query_tavily("q", "key") == []
+    _respond(monkeypatch, ["not", "a", "dict"])
+    assert web_search.query_tavily("q", "key") == []
+
+
+def test_query_tavily_sanitizes_and_filters_results(monkeypatch):
+    _respond(
+        monkeypatch,
+        {
+            "results": [
+                "junk",
+                {"url": "javascript:alert(1)", "content": "bad scheme"},
+                {"url": "https://ok.example/a", "content": "", "raw_content": "  "},
+                {"url": "https://ok.example/b", "content": "only snippet text", "title": ""},
+                {"url": "https://ok.example/c", "raw_content": "full page", "content": "s"},
+            ]
+        },
+    )
+    hits = web_search.query_tavily("q", "key")
+    assert [h["url"] for h in hits] == ["https://ok.example/b", "https://ok.example/c"]
+    assert hits[0]["title"] == "https://ok.example/b"
+    assert hits[0]["text"] == "only snippet text"
+    assert hits[1]["text"] == "full page"
+
+
+# -- Source accumulation -----------------------------------------------------
+
+
+def test_append_source_hit_merges_same_url_and_respects_caps():
+    by_url: dict = {}
+    web_search._append_source_hit(by_url, {"url": "", "text": "x"})
+    web_search._append_source_hit(by_url, {"url": "https://a.example/p", "text": "  "})
+    web_search._append_source_hit(by_url, {"url": "https://a.example/p/", "text": "first"})
+    web_search._append_source_hit(
+        by_url, {"url": "https://a.example/p", "text": "second", "snippet": "late snippet"}
+    )
+    web_search._append_source_hit(by_url, {"url": "https://a.example/p", "text": "second"})
+    assert len(by_url) == 1
+    entry = next(iter(by_url.values()))
+    assert entry["texts"] == ["first", "second"]
+    assert entry["snippet"] == "late snippet"
+
+
+def test_append_source_hit_stops_at_source_limit(monkeypatch):
+    monkeypatch.setattr(web_search, "MAX_WEB_SOURCES", 2)
+    by_url: dict = {}
+    for i in range(5):
+        web_search._append_source_hit(by_url, {"url": f"https://s{i}.example/", "text": "t"})
+    assert len(by_url) == 2
+
+
+# -- run_web_search ----------------------------------------------------------
+
+_DOC = _sentences(3)
+
+
+def test_run_web_search_requires_configuration(pre, monkeypatch):
+    monkeypatch.delenv("TAVILY_API_KEY", raising=False)
+    with pytest.raises(web_search.WebSearchError) as info:
+        web_search.run_web_search(_DOC, pre)
+    assert info.value.code == "web_search_unconfigured"
+
+    monkeypatch.setenv("PLAGCHECK_PUBLIC_DEPLOY", "1")
+    monkeypatch.delenv("APP_PASSWORD", raising=False)
+    with pytest.raises(web_search.WebSearchError) as info:
+        web_search.run_web_search(_DOC, pre)
+    assert info.value.code == "web_search_auth_required"
+
+
+def test_run_web_search_raises_first_error_when_every_query_fails(pre):
+    def failing(_q, _key):
+        raise web_search.WebSearchError("quota", "web_search_quota_exceeded", 429)
+
+    with pytest.raises(web_search.WebSearchError) as info:
+        web_search.run_web_search(_DOC, pre, query_fn=failing, max_queries=3)
+    assert info.value.code == "web_search_quota_exceeded"
+
+
+def test_run_web_search_wraps_unexpected_query_failures(pre):
+    def crashing(_q, _key):
+        raise RuntimeError("boom")
+
+    with pytest.raises(web_search.WebSearchError) as info:
+        web_search.run_web_search(_DOC, pre, query_fn=crashing, max_queries=2)
+    assert info.value.code == "web_search_upstream_error"
+
+
+def test_run_web_search_with_no_hits_reports_zero_similarity(pre):
+    result = web_search.run_web_search(_DOC, pre, query_fn=lambda *_: [], max_queries=3)
+    assert result["overall_similarity"] == 0.0
+    assert result["sources"] == []
+    assert result["partial"] is False
+
+
+def test_run_web_search_ignores_sources_that_share_no_text(pre):
+    unrelated = [
+        {
+            "url": "https://other.example/x",
+            "title": "Other",
+            "snippet": "",
+            "text": "Completely different gardening advice about tomatoes and soil.",
+        }
+    ]
+    result = web_search.run_web_search(_DOC, pre, query_fn=lambda *_: unrelated, max_queries=2)
+    assert result["sources"] == []
+    assert result["overall_similarity"] == 0.0

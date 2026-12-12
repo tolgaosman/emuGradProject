@@ -5,6 +5,7 @@ import os
 import re
 import tokenize as py_tokenize
 from collections.abc import Iterable
+from functools import lru_cache
 from tokenize import TokenError
 
 import nltk
@@ -15,6 +16,8 @@ from nltk.tokenize import word_tokenize
 from .language import strip_comments_and_strings
 
 logger = logging.getLogger(__name__)
+
+_STEM_CACHE_SIZE = 65_536
 
 _BACKEND_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 
@@ -73,6 +76,14 @@ def load_raw_exclusion_terms(exclusions_path: str | None = None) -> list[str]:
     return out
 
 
+class _CachedStemmer(PorterStemmer):
+    """Porter stemmer that memoizes results; documents repeat a small vocabulary."""
+
+    def __init__(self):
+        super().__init__()
+        self.stem = lru_cache(maxsize=_STEM_CACHE_SIZE)(super().stem)  # type: ignore[method-assign]
+
+
 class Preprocessor:
     """The 6-step NLP pipeline.
 
@@ -89,7 +100,7 @@ class Preprocessor:
     ):
         """Build the stemmed stopword set and the stemmed exclusion set."""
         self.k = k
-        self.stemmer = PorterStemmer()
+        self.stemmer = _CachedStemmer()
         # Tokens are stemmed before they are compared against these sets, so
         # the sets must be stemmed too for the comparison to match.
         self.stop_words = {self.stemmer.stem(w) for w in _english_stopwords()}

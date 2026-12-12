@@ -789,29 +789,6 @@
     0 0 0 5px var(--focus);
 }
 
-.range-ticks {
-  position: relative;
-  height: 16px;
-  margin: -4px 8px 0;
-}
-
-.range-tick {
-  position: absolute;
-  top: 0;
-  padding: 0 2px;
-  border: 0;
-  background: none;
-  color: var(--text-3);
-  font-size: 11px;
-  font-variant-numeric: tabular-nums;
-  transform: translateX(-50%);
-  transition: color var(--duration-fast) var(--ease-out);
-}
-
-.range-tick:hover:not(:disabled) {
-  color: var(--text);
-}
-
 .disclosure {
   display: flex;
   align-items: center;
@@ -919,11 +896,6 @@
 
 .exclusion-sub {
   margin-top: var(--space-1);
-}
-
-.exclusion-input-row {
-  display: flex;
-  gap: var(--space-2);
 }
 
 .text-input {
