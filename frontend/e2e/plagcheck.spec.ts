@@ -120,4 +120,82 @@ test.describe('PlagCheck E2E', () => {
     await expect(page.locator('.web-summary-inline .risk-pill')).toHaveText('Very high')
     await expect(page.getByText('Example Reference Paper')).toBeVisible()
   })
+
+  test('Web Search with several documents opens on an overview, then drills into one', async ({ page }) => {
+    await page.route('**/api/status', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          status: 'ok',
+          service: 'plagcheck',
+          version: '4.0.0',
+          offline: true,
+          storage: 'json',
+          web_search_available: true,
+          web_search_disabled_reason: null,
+          web_max_queries: 20,
+          web_max_files: 5,
+        }),
+      })
+    })
+    const webDoc = (name: string, score: number, title: string) => ({
+      name,
+      document_text: 'Academic plagiarism detection systems evaluate text similarity.',
+      web_search: {
+        overall_similarity: score,
+        queries_used: 1,
+        queries_completed: 1,
+        candidate_sentences_total: 1,
+        sampled_char_ratio: 1.0,
+        max_queries: 20,
+        partial: false,
+        sources: [
+          { number: 1, title, url: 'https://example.org/p', snippet: '', coverage: score, spans: [[0, 63]] },
+        ],
+        passages: [{ id: 0, start: 0, end: 63, source_numbers: [1] }],
+      },
+    })
+    await page.route('**/api/check-web', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          scan_id: '22222222-2222-4222-8222-222222222222',
+          mode: 'web_search',
+          algorithm: 'auto',
+          threshold: 0.7,
+          min_match_words: 8,
+          matrix: { names: ['01_identical_original.txt', '02_partial_source.txt'], scores: [[1, 0], [0, 1]] },
+          pairs: [],
+          similarity_indices: {},
+          source_breakdowns: {},
+          files: [],
+          web_documents: [
+            webDoc('01_identical_original.txt', 0.9, 'Paper One'),
+            webDoc('02_partial_source.txt', 0.4, 'Paper Two'),
+          ],
+          errors: [],
+        }),
+      })
+    })
+
+    await page.goto('/')
+    await page.getByRole('radio', { name: 'Web Search' }).click()
+    await page
+      .locator('input[type="file"]')
+      .first()
+      .setInputFiles([path.join(demoDir, '01_identical_original.txt'), path.join(demoDir, '02_partial_source.txt')])
+    await page.getByRole('button', { name: /Run/i }).click()
+    await page.getByRole('button', { name: /Confirm & Search Web/i }).click()
+
+    await expect(page.getByRole('heading', { name: /Searched documents \(2\)/ })).toBeVisible()
+    await expect(page.getByText('Paper One')).toHaveCount(0)
+
+    await page.locator('.web-overview-row', { hasText: '02_partial_source.txt' }).click()
+    await expect(page.getByText('Paper Two')).toBeVisible()
+
+    await page.getByRole('button', { name: /All documents/ }).click()
+    await expect(page.getByRole('heading', { name: /Searched documents \(2\)/ })).toBeVisible()
+  })
 })

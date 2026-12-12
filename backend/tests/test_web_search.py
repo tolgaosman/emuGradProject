@@ -372,6 +372,17 @@ def test_check_web_accepts_multiple_documents(client, monkeypatch):
     assert "copied.txt" in pdf_text
     assert "original.txt" in pdf_text
 
+    single = client.get(f"/api/report/{body['scan_id']}/report.pdf?document=copied.txt")
+    assert single.status_code == 200
+    assert "copied" in single.headers["Content-Disposition"]
+    with pymupdf.open("pdf", single.data) as doc:
+        single_text = "\n".join(str(page.get_text()) for page in doc)
+    assert "copied.txt" in single_text
+    assert "original.txt" not in single_text
+
+    missing = client.get(f"/api/report/{body['scan_id']}/report.pdf?document=nope.txt")
+    assert missing.status_code == 404
+
 
 def test_check_web_rejects_too_many_documents(client, monkeypatch):
     monkeypatch.setenv("TAVILY_API_KEY", "tvly-test")

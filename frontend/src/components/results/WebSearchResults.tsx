@@ -1,6 +1,8 @@
 import { useMemo, useRef, useState } from 'react'
+import { downloadFile, exportUrls } from '../../api/client'
 import type { CheckResponse, WebDocument } from '../../api/types'
-import { formatDuration, formatPercent, pluralize } from '../../lib/format'
+import { useToast } from '../../hooks/useToast'
+import { formatDuration, formatPercent, pluralize, stem } from '../../lib/format'
 import { isFlagged, riskBand } from '../../lib/risk'
 import { DocumentPane } from '../inspector/DocumentPane'
 import type { TaggedSpan } from '../inspector/DocumentPane'
@@ -46,10 +48,24 @@ export function WebSearchResults({
 }: WebSearchResultsProps) {
   const documents = useMemo(() => documentsOf(result), [result])
   const [activeName, setActiveName] = useState<string | null>(null)
-  const active = documents.find((d) => d.name === activeName) ?? documents[0]
+  const multi = documents.length > 1
+  const active = multi ? documents.find((d) => d.name === activeName) : documents[0]
   const overall = Math.max(0, ...documents.map((d) => d.web_search.overall_similarity))
   const sourceTotal = documents.reduce((sum, d) => sum + d.web_search.sources.length, 0)
   const flagged = isFlagged(overall, threshold)
+  const toast = useToast()
+  const [documentBusy, setDocumentBusy] = useState(false)
+
+  const exportPdf = () => {
+    if (!multi || !active) {
+      onExport('pdf')
+      return
+    }
+    setDocumentBusy(true)
+    downloadFile(exportUrls.pdf(result.scan_id, active.name), `Web Similarity Report - ${stem(active.name)}.pdf`)
+      .catch((err: unknown) => toast.show(err instanceof Error ? err.message : 'PDF export failed.', 'error'))
+      .finally(() => setDocumentBusy(false))
+  }
 
   return (
     <div className="results web-results">
@@ -69,7 +85,11 @@ export function WebSearchResults({
         </div>
 
         <div className="results-actions">
-          <ExportMenu onExport={onExport} busy={exportBusy} kinds={['pdf']} />
+          <ExportMenu
+            onExport={exportPdf}
+            busy={documentBusy ? 'pdf' : exportBusy}
+            kinds={['pdf']}
+          />
           <button type="button" className="btn btn-ghost btn-sm" onClick={onNewScan}>
             Clear scan
           </button>
@@ -85,30 +105,16 @@ export function WebSearchResults({
         </div>
       )}
 
-      {documents.length > 1 && (
-        <div className="web-doc-tabs" role="tablist" aria-label="Searched documents">
-          {documents.map((doc) => {
-            const score = doc.web_search.overall_similarity
-            const selected = doc.name === active?.name
-            return (
-              <button
-                key={doc.name}
-                type="button"
-                role="tab"
-                aria-selected={selected}
-                className="web-doc-tab"
-                data-active={selected || undefined}
-                onClick={() => setActiveName(doc.name)}
-              >
-                <span className="web-doc-tab-name truncate" title={doc.name}>
-                  {doc.name}
-                </span>
-                <span className="web-doc-tab-score num" data-band={riskBand(score)}>
-                  {formatPercent(score)}
-                </span>
-              </button>
-            )
-          })}
+      {multi && !active && <WebOverview documents={documents} onOpen={setActiveName} />}
+
+      {multi && active && (
+        <div className="web-doc-back">
+          <button type="button" className="btn btn-ghost btn-sm" onClick={() => setActiveName(null)}>
+            ← All documents
+          </button>
+          <span className="web-doc-back-name truncate" title={active.name}>
+            {active.name}
+          </span>
         </div>
       )}
 
@@ -120,6 +126,45 @@ export function WebSearchResults({
         />
       )}
     </div>
+  )
+}
+
+function WebOverview({
+  documents,
+  onOpen,
+}: {
+  documents: WebDocument[]
+  onOpen: (name: string) => void
+}) {
+  return (
+    <section className="card" aria-labelledby="web-overview-title">
+      <header className="card-head">
+        <h2 id="web-overview-title" className="card-title">
+          Searched documents ({documents.length})
+        </h2>
+        <span className="web-overview-hint">Select a document to inspect its matched sources.</span>
+      </header>
+      <ul className="web-overview-list">
+        {documents.map((doc) => {
+          const score = doc.web_search.overall_similarity
+          const count = doc.web_search.sources.length
+          return (
+            <li key={doc.name}>
+              <button type="button" className="web-overview-row" onClick={() => onOpen(doc.name)}>
+                <span className="web-overview-name truncate" title={doc.name}>
+                  {doc.name}
+                </span>
+                <span className="web-overview-meta">{pluralize(count, 'matched source')}</span>
+                <span className="web-overview-score num" data-band={riskBand(score)}>
+                  {formatPercent(score)}
+                </span>
+                <RiskPill score={score} identical={false} />
+              </button>
+            </li>
+          )
+        })}
+      </ul>
+    </section>
   )
 }
 

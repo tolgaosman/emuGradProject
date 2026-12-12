@@ -113,7 +113,8 @@ export async function deleteScan(scanId: string): Promise<void> {
 }
 
 export const exportUrls = {
-  pdf: (scanId: string) => `${API_BASE}${reportPath(scanId)}/report.pdf`,
+  pdf: (scanId: string, document?: string) =>
+    `${API_BASE}${reportPath(scanId)}/report.pdf${document ? `?document=${encodeURIComponent(document)}` : ''}`,
   xlsx: (scanId: string) => `${API_BASE}${reportPath(scanId)}/matrix.xlsx`,
   heatmap: (scanId: string, ref?: string) =>
     `${API_BASE}${reportPath(scanId)}/heatmap.png?ref=${encodeURIComponent(ref ?? 'all')}`,

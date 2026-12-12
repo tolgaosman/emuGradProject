@@ -1090,6 +1090,12 @@ def api_report_pdf(scan_uuid):
     mode = record.get("mode") or record.get("algorithm")
     if mode == "web_search":
         files_map = (sidecar or {}).get("files") or {}
+        only = request.args.get("document")
+        documents = [
+            doc
+            for doc in _sidecar_web_documents(sidecar)
+            if not only or doc["name"] == only
+        ]
         parts = [
             reporter.web_pdf_bytes(
                 doc["name"],
@@ -1098,14 +1104,17 @@ def api_report_pdf(scan_uuid):
                 threshold=record.get("threshold", DEFAULT_THRESHOLD),
                 created_at=record.get("timestamp") or record.get("created_at"),
             )
-            for doc in _sidecar_web_documents(sidecar)
+            for doc in documents
         ]
         if not parts:
             raise ApiError("Report not found.", "not_found", 404)
+        title = "Web Similarity Report"
+        if only:
+            title = f"{title} - {os.path.splitext(documents[0]['name'])[0]}"
         return _attachment(
             _merge_pdfs(parts),
             "application/pdf",
-            _export_name(record, "Web Similarity Report", "pdf"),
+            _export_name(record, title, "pdf"),
         )
     texts = sidecar.get("files") if sidecar else None
     min_match_words = record.get("min_match_words")
