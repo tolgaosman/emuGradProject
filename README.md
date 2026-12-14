@@ -172,7 +172,7 @@ come back as `{error, code, ...}` JSON.
 **Example request:**
 
 ```bash
-curl -X POST http://localhost:5000/api/check \
+curl -X POST http://localhost:5001/api/check \
   -F "files=@samples/sample_a.txt" \
   -F "files=@samples/sample_b.txt" \
   -F "mode=text_similarity" \
@@ -202,11 +202,12 @@ npm install
 npm run dev      # http://localhost:5173, proxies /api to the Flask server
 ```
 
-Run the Flask API (`python backend/app.py`) alongside it. The UI offers two
-workspaces — **One vs many** (a reference document checked against
-candidates) and **Batch · class** (every submission against every other) —
-plus a comparison inspector with side-by-side highlighted matches, a scan
-history drawer, and CSV/HTML/PDF/PNG export.
+Run the Flask API (`python backend/app.py`) alongside it. The UI offers three
+workspaces — **One vs many** (a reference document checked against candidates),
+**Batch · class** (every submission against every other), and optional
+**Web Search** (single or multi-document web similarity via Tavily) — plus a
+comparison inspector with side-by-side highlighted matches, a scan history
+drawer, and CSV/Excel/HTML/PDF/PNG export.
 
 ## Output artifacts
 
