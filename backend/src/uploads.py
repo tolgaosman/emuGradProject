@@ -11,7 +11,7 @@ from urllib.parse import quote
 
 from .engine import ALGORITHMS_BY_MODE
 from .language import MODES, is_allowed_for_mode, language_for_extension
-from .loader import MAX_BYTES, FileLoader, FileLoadError
+from .loader import MAX_BYTES, FileLoader, FileLoadError, unique_name
 from .preprocessor import Preprocessor
 from .similarity_index import DEFAULT_MIN_MATCH_WORDS
 
@@ -57,11 +57,17 @@ def content_disposition(filename: str) -> str:
     return f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(filename)}"
 
 
+def record_created_at(record: dict) -> str | None:
+    """When a stored scan ran: records carry `timestamp`; older ones `created_at`."""
+    return record.get("timestamp") or record.get("created_at")
+
+
 def export_name(record: dict, title: str, ext: str) -> str:
     """Descriptive download name, e.g. `Similarity Report - Text - 4 files - 2026-11-18.pdf`."""
-    kind = "Code" if (record.get("mode") or "").startswith("code") else "Text"
+    mode = record.get("mode") or ""
+    kind = "Code" if mode.startswith("code") else "Web" if mode == "web_search" else "Text"
     count = len(record.get("files") or [])
-    date = str(record.get("created_at") or "")[:10] or datetime.now().strftime("%Y-%m-%d")
+    date = str(record_created_at(record) or "")[:10] or datetime.now().strftime("%Y-%m-%d")
     parts = [title, kind]
     if count:
         parts.append(f"{count} file{'s' if count != 1 else ''}")
@@ -160,16 +166,6 @@ def validate_params(
         excluded_terms=parse_excluded_terms(raw_excluded),
         use_default_exclusions=parse_bool(raw_use_default, True),
     )
-
-
-def unique_name(name: str, seen: dict[str, int]) -> str:
-    """Disambiguate a repeated display name as `stem (2).ext`, `stem (3).ext`, ..."""
-    occurrence = seen.get(name, 0)
-    seen[name] = occurrence + 1
-    if not occurrence:
-        return name
-    stem, ext = os.path.splitext(name)
-    return f"{stem} ({occurrence + 1}){ext}"
 
 
 def ingest_saved_file(

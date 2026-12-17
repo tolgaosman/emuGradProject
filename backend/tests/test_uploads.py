@@ -209,3 +209,22 @@ def test_stage_uploads_flags_unusable_archives(stage):
 def test_code_mode_rejects_text_files(stage):
     batch = stage([_Upload("essay.txt", _TEXT)], mode="code_similarity")
     assert "not accepted" in batch.errors[0]["error"]
+
+
+def test_unique_name_never_reuses_a_name_it_already_handed_out():
+    seen: dict[str, int] = {}
+    names = [uploads.unique_name(n, seen) for n in ["a.txt", "a.txt", "a (2).txt", "a.txt"]]
+    assert len(set(names)) == 4
+    assert names[0] == "a.txt"
+
+
+def test_unique_name_survives_a_pre_existing_numbered_name():
+    seen: dict[str, int] = {}
+    names = [uploads.unique_name(n, seen) for n in ["a (2).txt", "a.txt", "a.txt"]]
+    assert len(set(names)) == 3
+
+
+def test_export_name_uses_the_saved_timestamp_and_labels_web_scans():
+    record = {"mode": "web_search", "files": [{}], "timestamp": "2026-03-05T09:00:00+03:00"}
+    assert uploads.export_name(record, "Report", "pdf") == "Report - Web - 1 file - 2026-03-05.pdf"
+    assert uploads.record_created_at({"created_at": "x"}) == "x"

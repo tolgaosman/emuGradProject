@@ -11,7 +11,7 @@ from dotenv import load_dotenv
 from src.audit import AuditLogger
 from src.engine import ALGORITHMS_BY_MODE, ScanEngine
 from src.language import MODES, language_for_extension
-from src.loader import MAX_FILES, FileLoader
+from src.loader import MAX_FILES, FileLoader, unique_name
 from src.models import ASTModel, CosineModel, JaccardModel, WinnowingModel
 from src.preprocessor import Preprocessor
 from src.reporter import ReportGenerator
@@ -201,14 +201,7 @@ def main():
             # `new/report.txt`); without this they'd overwrite each other in
             # file_data and silently collapse the batch. Mirrors the same
             # disambiguation `app.py` does for duplicate uploads.
-            base = os.path.basename(path)
-            occurrence = name_counts.get(base, 0)
-            name_counts[base] = occurrence + 1
-            if occurrence:
-                stem, dupe_ext = os.path.splitext(base)
-                name = f"{stem} ({occurrence + 1}){dupe_ext}"
-            else:
-                name = base
+            name = unique_name(os.path.basename(path), name_counts)
 
             file_data[name] = {
                 "raw": raw_text,

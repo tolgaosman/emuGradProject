@@ -281,3 +281,16 @@ def test_heatmap_tolerates_mathtext_in_names(client):
     body = _scan(client, _upload("$x^2$.txt", PROSE), _upload("b.txt", PROSE))
     resp = client.get(f"/api/report/{body['scan_id']}/heatmap.png?ref=all")
     assert resp.status_code == 200
+
+
+def test_exports_are_named_after_the_scan_date_not_today(client, tmp_path):
+    body = _scan(client, _upload("a.txt", PROSE), _upload("b.txt", PROSE))
+    record_path = tmp_path / "scans" / f"{body['scan_id']}.json"
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    record["timestamp"] = "2020-01-02T10:30:00+00:00"
+    record_path.write_text(json.dumps(record), encoding="utf-8")
+
+    for suffix in ("matrix.xlsx", "report.pdf"):
+        resp = client.get(f"/api/report/{body['scan_id']}/{suffix}")
+        assert resp.status_code == 200
+        assert "2020-01-02" in resp.headers["Content-Disposition"]

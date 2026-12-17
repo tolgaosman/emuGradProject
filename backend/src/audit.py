@@ -21,9 +21,9 @@ class AuditLogger:
     document content.
     """
 
-    def __init__(self, log_path: str = _DEFAULT_LOG_PATH):
-        """Set where fallback events are appended when the DB is unavailable."""
-        self.log_path = log_path
+    def __init__(self, log_path: str | None = None):
+        """Set where fallback events go when the DB is down (`AUDIT_LOG_PATH` overrides)."""
+        self.log_path = log_path or os.environ.get("AUDIT_LOG_PATH") or _DEFAULT_LOG_PATH
 
     def _get_connection(self):
         """Return a new DB connection, or None if the DB is unreachable."""

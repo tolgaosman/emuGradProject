@@ -49,3 +49,19 @@ def test_to_csv_quotes_names_containing_commas():
     assert rows[0] == ["", "rapor, kopya.txt", "b.txt"]
     assert rows[1][0] == "rapor, kopya.txt"
     assert len(rows[1]) == 3
+
+
+def test_score_equal_to_threshold_is_flagged():
+    """0.70 must meet a 0.70 threshold; float32 storage turned it into 0.699999988."""
+    m = ComparisonMatrix(["a", "b"])
+    m.set(0, 1, 0.7)
+    assert m.get(0, 1) == 0.7
+    assert m.get_flagged(0.7)
+
+
+def test_csv_neutralizes_formula_like_file_names():
+    m = ComparisonMatrix(["=cmd.txt", "ok.txt", "-x.txt"])
+    csv_text = m.to_csv()
+    assert "'=cmd.txt" in csv_text
+    assert "'-x.txt" in csv_text
+    assert "\nok.txt," in csv_text

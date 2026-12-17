@@ -19,14 +19,13 @@ import time
 import uuid
 from datetime import datetime
 
-from . import db
+from . import db, paths
 from .engine import ScanResult
 from .language import MODES
 
 PERSISTED_MODES = MODES | {"web_search"}
 
 _SYSTEM_USER_EMAIL = "system@plagcheck.local"
-_JSON_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "output", "scans"))
 _TEXTS_SUFFIX = "_texts.json"
 #: How long a `storage_backend()` probe is trusted. The UI polls status every
 #: few seconds; without this each poll would open (or time out) a DB socket.
@@ -58,9 +57,9 @@ def _timestamp_key(value: str | None) -> float:
 class ScanRepository:
     """Persists and retrieves scan results across the relational schema."""
 
-    def __init__(self, json_dir: str = _JSON_DIR):
+    def __init__(self, json_dir: str | None = None):
         """Set the JSON fallback directory (records and raw-text sidecars)."""
-        self.json_dir = json_dir
+        self.json_dir = json_dir or paths.scans_dir()
         self._storage_probe: tuple[float, str] | None = None
 
     def _get_connection(self):
@@ -394,7 +393,9 @@ class ScanRepository:
                 "), "
                 "(SELECT COUNT(*) FROM scan_pair p WHERE p.scan_id = r.scan_id AND p.flagged), "
                 "(SELECT a.algorithm_name FROM scan_algorithm a WHERE a.scan_id = r.scan_id "
-                " AND a.algorithm_name = ANY(%s) LIMIT 1) "
+                " AND a.algorithm_name = ANY(%s) LIMIT 1), "
+                "(SELECT COUNT(*) FROM scan_file f WHERE f.scan_id = r.scan_id "
+                " AND f.similarity_index >= r.threshold) "
                 "FROM scan_request r ORDER BY r.scan_timestamp DESC LIMIT %s",
                 (sorted(PERSISTED_MODES), limit),
             )
@@ -407,9 +408,11 @@ class ScanRepository:
                 "threshold": threshold,
                 "file_names": list(names or []),
                 "max_score": float(max_score) if max_score is not None else None,
-                "flagged_count": int(flagged),
+                # Web Search scans have no pairs: a document is flagged by its own index.
+                "flagged_count": int(web_flagged if mode == "web_search" else flagged),
             }
-            for scan_uuid, timestamp, threshold, names, max_score, flagged, mode in rows
+            for scan_uuid, timestamp, threshold, names, max_score, flagged, mode, web_flagged
+            in rows
         ]
 
     def _load_db(self, conn, scan_uuid: str) -> dict | None:
@@ -440,7 +443,7 @@ class ScanRepository:
 
             cur.execute(
                 "SELECT file_id, file_name, file_size_bytes, file_format, similarity_index "
-                "FROM scan_file WHERE scan_id = %s",
+                "FROM scan_file WHERE scan_id = %s ORDER BY file_id",
                 (scan_id,),
             )
             files = {
@@ -539,9 +542,11 @@ def _summarize(record: dict) -> dict:
         indices = [f["similarity_index"] for f in files if f.get("similarity_index") is not None]
         max_score = max(indices, default=0.0)
     flagged_count = sum(1 for p in pairs if p.get("flagged"))
-    if mode == "web_search" and max_score is not None:
+    if mode == "web_search":
         thr = float(record.get("threshold") or 0.70)
-        flagged_count = 1 if max_score >= thr else 0
+        flagged_count = sum(
+            1 for f in files if (f.get("similarity_index") or 0.0) >= thr
+        )
     return {
         "scan_uuid": record["scan_uuid"],
         "timestamp": record.get("timestamp"),

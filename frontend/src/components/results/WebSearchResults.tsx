@@ -3,6 +3,7 @@ import { downloadFile, exportUrls } from '../../api/client'
 import type { CheckResponse, WebDocument } from '../../api/types'
 import { useToast } from '../../hooks/useToast'
 import { formatDuration, formatPercent, pluralize, stem } from '../../lib/format'
+import { mergeAdjacentPassages } from '../../lib/passages'
 import { isFlagged, riskBand } from '../../lib/risk'
 import { DocumentPane } from '../inspector/DocumentPane'
 import type { TaggedSpan } from '../inspector/DocumentPane'
@@ -179,7 +180,7 @@ function WebDocumentResult({ doc, minMatchWords }: { doc: WebDocument; minMatchW
   const sourceRefs = useRef<Record<number, HTMLLIElement | null>>({})
 
   const sources = useMemo(() => web.sources ?? [], [web.sources])
-  const passages = useMemo(() => web.passages ?? [], [web.passages])
+  const passages = useMemo(() => mergeAdjacentPassages(docText, web.passages ?? []), [docText, web.passages])
 
   const taggedSpans: TaggedSpan[] = useMemo(
     () =>

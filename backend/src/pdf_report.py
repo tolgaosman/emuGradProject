@@ -608,7 +608,9 @@ def _break_long_runs(chunk: str) -> str:
 
 def _render_web_passages_html(text: str, passages: list[dict]) -> str:
     """Render full document text with `[1]` / `[1, 2]` source-numbered highlights."""
-    ordered = sorted(passages, key=lambda p: (int(p["start"]), int(p["end"])))
+    from .web_search import merge_adjacent_passages
+
+    ordered = merge_adjacent_passages(text, passages)
     parts: list[str] = []
     cursor = 0
     for passage in ordered:

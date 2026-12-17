@@ -20,6 +20,7 @@ import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
+from . import paths
 from .reporter import _merge_spans, is_identical_text, matched_spans
 from .similarity_index import (
     DEFAULT_MIN_MATCH_WORDS,
@@ -47,9 +48,7 @@ DEFAULT_CACHE_TTL_S = 86_400.0
 #: Tavily responses are cached on disk so repeating a scan yields identical results
 #: (live search is non-deterministic) and does not spend API quota. Shared across
 #: gunicorn workers because it lives on the filesystem.
-_CACHE_DIR = os.path.abspath(
-    os.path.join(os.path.dirname(__file__), "..", "..", "output", "web_cache")
-)
+_CACHE_DIR: str | None = None  # tests override; default is `<output dir>/web_cache`
 _SEARCH_DEPTH = "basic"
 _RESULTS_PER_QUERY = 5
 
@@ -131,9 +130,37 @@ def default_cache_ttl_s() -> float:
     return max(0.0, val)
 
 
+def _cache_dir() -> str:
+    return _CACHE_DIR or os.path.join(paths.output_dir(), "web_cache")
+
+
 def _cache_path(query: str) -> str:
     key = f"{query}|{_RESULTS_PER_QUERY}|{_SEARCH_DEPTH}"
-    return os.path.join(_CACHE_DIR, hashlib.sha256(key.encode("utf-8")).hexdigest() + ".json")
+    return os.path.join(_cache_dir(), hashlib.sha256(key.encode("utf-8")).hexdigest() + ".json")
+
+
+def prune_cache() -> int:
+    """Delete cache files older than the TTL (all of them when the cache is off).
+
+    Each entry can hold up to ~250 kB of page text, so without this the cache
+    folder would grow for as long as the server runs. Returns files removed.
+    """
+    cutoff = time.time() - default_cache_ttl_s()
+    removed = 0
+    try:
+        entries = list(os.scandir(_cache_dir()))
+    except OSError:
+        return 0
+    for entry in entries:
+        if not entry.name.endswith((".json", ".tmp")):
+            continue
+        try:
+            if entry.stat().st_mtime < cutoff:
+                os.remove(entry.path)
+                removed += 1
+        except OSError:
+            continue
+    return removed
 
 
 def _cache_get(query: str) -> list[dict] | None:
@@ -158,8 +185,8 @@ def _cache_put(query: str, results: list[dict]) -> None:
         return
     tmp_path = None
     try:
-        os.makedirs(_CACHE_DIR, exist_ok=True)
-        fd, tmp_path = tempfile.mkstemp(dir=_CACHE_DIR, suffix=".tmp")
+        os.makedirs(_cache_dir(), exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(dir=_cache_dir(), suffix=".tmp")
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump({"saved_at": time.time(), "results": results}, fh)
         os.replace(tmp_path, _cache_path(query))
@@ -439,6 +466,29 @@ def build_attributed_passages(sources: list[dict]) -> list[dict]:
     ]
 
 
+def merge_adjacent_passages(text: str, passages: list[dict]) -> list[dict]:
+    """Fuse passages separated only by punctuation/whitespace into single blocks.
+
+    Sources rarely cover exactly the same range, so one paragraph can split
+    into dozens of tiny passages that each get their own `[1, 2, 5]` tag.
+    Joining neighbours with no word between them keeps the page readable; the
+    merged block lists every source of the pieces it absorbed.
+    """
+    merged: list[dict] = []
+    for passage in sorted(passages, key=lambda p: (int(p["start"]), int(p["end"]))):
+        start, end = int(passage["start"]), int(passage["end"])
+        numbers = set(passage.get("source_numbers") or [])
+        if merged and not _WORD_RE.search(text[merged[-1]["end"] : start]):
+            last = merged[-1]
+            last["end"] = max(last["end"], end)
+            last["source_numbers"] = sorted(set(last["source_numbers"]) | numbers)
+        else:
+            merged.append(
+                {"id": passage["id"], "start": start, "end": end, "source_numbers": sorted(numbers)}
+            )
+    return merged
+
+
 def _append_source_hit(by_url: dict[str, dict], hit: dict) -> None:
     url = sanitize_http_url(hit.get("url"))
     if not url:
@@ -534,6 +584,9 @@ def run_web_search(
             _cache_put(q, fresh)
             return fresh
         return caller(q, api_key)
+
+    if caller is _REAL_QUERY_TAVILY:
+        prune_cache()
 
     if queries:
         pool = ThreadPoolExecutor(max_workers=workers)

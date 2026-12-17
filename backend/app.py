@@ -39,6 +39,7 @@ from src.uploads import (
     CheckParams,
     StagedBatch,
     ingest_saved_file,
+    record_created_at,
     stage_uploads,
     validate_params,
 )
@@ -1073,7 +1074,7 @@ def api_report_xlsx(scan_uuid):
         similarity_indices=similarity_indices,
         source_breakdowns=sidecar.get("source_breakdowns"),
         scan_uuid=scan_uuid,
-        created_at=record.get("created_at"),
+        created_at=record_created_at(record),
     )
     return _attachment(
         xlsx,
@@ -1103,13 +1104,13 @@ def api_report_pdf(scan_uuid):
                 files_map.get(doc["name"], {}).get("raw", ""),
                 doc["web_search"],
                 threshold=record.get("threshold", DEFAULT_THRESHOLD),
-                created_at=record.get("timestamp") or record.get("created_at"),
+                created_at=record_created_at(record),
             )
             for doc in documents
         ]
         if not parts:
             raise ApiError("Report not found.", "not_found", 404)
-        title = "Web Similarity Report"
+        title = "Similarity Report"
         if only:
             title = f"{title} - {os.path.splitext(documents[0]['name'])[0]}"
         return _attachment(
@@ -1150,7 +1151,7 @@ def api_report_pdf(scan_uuid):
         similarity_indices=similarity_indices,
         source_breakdowns=sidecar.get("source_breakdowns") if sidecar else None,
         scan_uuid=scan_uuid,
-        created_at=record.get("created_at"),
+        created_at=record_created_at(record),
     )
     return _attachment(pdf, "application/pdf", _export_name(record, "Similarity Report", "pdf"))
 
@@ -1165,13 +1166,23 @@ def api_report_html(scan_uuid):
     """
     scan_uuid = str(scan_uuid)
     record = _require_scan(scan_uuid)
-    loaded = repository.load_texts(scan_uuid)
-    texts, min_match_words = loaded if loaded else (None, 0)
+    sidecar = repository.load_sidecar(scan_uuid)
+    texts = sidecar.get("files") if sidecar else None
+    min_match_words = int(sidecar.get("min_match_words", 0)) if sidecar else 0
+    # Same exclusion settings the scan ran with, so the highlights match its score.
+    preprocessor = (
+        _preprocessor_for(
+            tuple(sidecar.get("excluded_terms") or ()),
+            bool(sidecar.get("use_default_exclusions", True)),
+        )
+        if sidecar and texts
+        else None
+    )
     page = reporter.html_report(
         _matrix_from_record(record),
         record.get("threshold", DEFAULT_THRESHOLD),
         file_data=texts,
-        preprocessor=_preprocessor() if texts else None,
+        preprocessor=preprocessor,
         min_match_words=min_match_words,
         pairs=record.get("pairs"),
         algorithm=record.get("algorithm_override"),

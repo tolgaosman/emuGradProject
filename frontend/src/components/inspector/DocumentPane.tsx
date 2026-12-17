@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { CSSProperties } from 'react'
+import { codePointToUtf16 } from '../../lib/passages'
 import { FoldIcon } from '../icons'
 
 export interface TaggedSpan {
@@ -36,7 +37,10 @@ const EMPTY_FOLDS: ReadonlySet<number> = new Set()
 
 /** Split `text` into lines of plain and matched runs preserving match IDs. */
 function toLines(text: string, spans: readonly TaggedSpan[]): Line[] {
-  const sorted = [...spans].sort((a, b) => a.start - b.start || a.end - b.end)
+  const toUnit = codePointToUtf16(text)
+  const sorted = spans
+    .map((s) => ({ ...s, start: toUnit(s.start), end: toUnit(s.end) }))
+    .sort((a, b) => a.start - b.start || a.end - b.end)
   const seenMatchIds = new Set<number>()
   const lines: Line[] = []
   let offset = 0

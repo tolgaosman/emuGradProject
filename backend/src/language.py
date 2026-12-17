@@ -6,6 +6,7 @@ engine all import from here so the supported languages (prose "text",
 python, java, c, cpp) stay consistent across the pipeline.
 """
 import re
+from functools import cache
 
 #: Maps a lowercase file extension to the language it represents.
 EXT_TO_LANGUAGE: dict[str, str] = {
@@ -66,6 +67,27 @@ def line_comment_prefix(language: str) -> str | None:
     return COMMENT_SYNTAX.get(language, (None, None, None))[0]
 
 
+_STRING_PATTERNS = (r'"(?:\\.|[^"\\\n])*"', r"'(?:\\.|[^'\\\n])*'")
+
+
+@cache
+def _comment_string_re(language: str) -> re.Pattern[str]:
+    """One regex that finds a comment or string literal, whichever starts first.
+
+    Scanning left to right in a single pass is what keeps an apostrophe inside
+    a comment (`// it's`) from being read as the start of a char literal that
+    swallows the rest of the file. String literals never span lines.
+    """
+    line_cm, block_start, block_end = COMMENT_SYNTAX.get(language, (None, None, None))
+    parts: list[str] = []
+    if block_start and block_end:
+        parts.append("(?s:" + re.escape(block_start) + ".*?" + re.escape(block_end) + ")")
+    if line_cm:
+        parts.append(re.escape(line_cm) + r"[^\n]*")
+    parts.extend(_STRING_PATTERNS)
+    return re.compile("|".join(parts))
+
+
 def strip_comments_and_strings(text: str, language: str) -> str:
     """Remove comments and string literals from `text` for `language`.
 
@@ -74,20 +96,15 @@ def strip_comments_and_strings(text: str, language: str) -> str:
     intentionally excluded — its own `tokenize`-based path already separates
     comments/strings without regex.
     """
-    line_cm, block_start, block_end = COMMENT_SYNTAX.get(language, (None, None, None))
-    out = text
+    block_start = COMMENT_SYNTAX.get(language, (None, None, None))[1]
 
-    # String/char literals first, so a comment marker inside a string isn't
-    # mistaken for the start of a real comment.
-    out = re.sub(r'"(?:\\.|[^"\\])*"', '""', out)
-    out = re.sub(r"'(?:\\.|[^'\\])*'", "''", out)
+    def replace(match: re.Match[str]) -> str:
+        token = match.group()
+        if block_start and token.startswith(block_start):
+            return ""
+        return token[0] * 2 if token[0] in "\"'" else ""
 
-    if block_start and block_end:
-        out = re.sub(re.escape(block_start) + r".*?" + re.escape(block_end), "", out, flags=re.S)
-    if line_cm:
-        out = re.sub(re.escape(line_cm) + r".*", "", out)
-
-    return out
+    return _comment_string_re(language).sub(replace, text)
 
 
 def blank_comments_and_strings(text: str, language: str) -> str:
@@ -99,20 +116,11 @@ def blank_comments_and_strings(text: str, language: str) -> str:
     from matched spans while still reporting offsets into the original
     source — deleting the text would shift every offset after it.
     """
-    line_cm, block_start, block_end = COMMENT_SYNTAX.get(language, (None, None, None))
 
-    def blank(match: re.Match) -> str:
+    def blank(match: re.Match[str]) -> str:
         return re.sub(r"[^\n]", " ", match.group())
 
-    out = re.sub(r'"(?:\\.|[^"\\])*"', blank, text)
-    out = re.sub(r"'(?:\\.|[^'\\])*'", blank, out)
-
-    if block_start and block_end:
-        out = re.sub(re.escape(block_start) + r".*?" + re.escape(block_end), blank, out, flags=re.S)
-    if line_cm:
-        out = re.sub(re.escape(line_cm) + r".*", blank, out)
-
-    return out
+    return _comment_string_re(language).sub(blank, text)
 
 
 # --------------------------------------------------------------------------

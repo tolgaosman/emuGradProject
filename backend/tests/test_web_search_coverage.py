@@ -375,3 +375,54 @@ def test_cache_ignores_expired_and_corrupt_entries(monkeypatch):
     with open(web_search._cache_path("bad"), "w", encoding="utf-8") as fh:
         fh.write("{not json")
     assert web_search._cache_get("bad") is None
+
+
+def test_merge_adjacent_passages_joins_neighbours_split_only_by_punctuation():
+    text = "alpha beta. gamma delta, then a completely unrelated stretch of words epsilon zeta"
+    passages = [
+        {"id": 0, "start": 0, "end": 10, "source_numbers": [1]},
+        {"id": 1, "start": 12, "end": 24, "source_numbers": [2, 1]},
+        {"id": 2, "start": 70, "end": 82, "source_numbers": [3]},
+    ]
+    merged = web_search.merge_adjacent_passages(text, passages)
+    assert [(m["start"], m["end"], m["source_numbers"]) for m in merged] == [
+        (0, 24, [1, 2]),
+        (70, 82, [3]),
+    ]
+    assert merged[0]["id"] == 0
+
+
+def test_merge_adjacent_passages_keeps_word_separated_passages_apart():
+    text = "one two three four five"
+    passages = [
+        {"id": 0, "start": 0, "end": 3, "source_numbers": [1]},
+        {"id": 1, "start": 8, "end": 13, "source_numbers": [2]},
+    ]
+    assert len(web_search.merge_adjacent_passages(text, passages)) == 2
+
+
+def test_prune_cache_removes_only_expired_entries(monkeypatch):
+    import os
+
+    monkeypatch.setenv("WEB_SEARCH_CACHE_TTL_S", "100")
+    web_search._cache_put("old", [{"url": "https://x.test/old"}])
+    web_search._cache_put("new", [{"url": "https://x.test/new"}])
+    old_file = web_search._cache_path("old")
+    ancient = os.path.getmtime(old_file) - 1000
+    os.utime(old_file, (ancient, ancient))
+
+    assert web_search.prune_cache() == 1
+    assert not os.path.exists(old_file)
+    assert web_search._cache_get("new") is not None
+
+
+def test_prune_cache_clears_everything_when_the_cache_is_disabled(monkeypatch):
+    monkeypatch.setenv("WEB_SEARCH_CACHE_TTL_S", "100")
+    web_search._cache_put("q", [{"url": "https://x.test"}])
+    monkeypatch.setenv("WEB_SEARCH_CACHE_TTL_S", "0")
+    assert web_search.prune_cache() == 1
+
+
+def test_prune_cache_ignores_a_missing_folder(monkeypatch, tmp_path):
+    monkeypatch.setattr(web_search, "_CACHE_DIR", str(tmp_path / "never-created"))
+    assert web_search.prune_cache() == 0

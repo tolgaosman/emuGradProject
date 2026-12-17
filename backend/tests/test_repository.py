@@ -294,7 +294,7 @@ def test_list_db_maps_rows(monkeypatch, tmp_path):
     fake_cursor = MagicMock()
     fake_cursor.fetchall.return_value = [
         ("0f0e0d0c-0000-4000-8000-000000000001", datetime(2026, 1, 1), 0.7,
-         ["a.txt", "b.txt"], 0.91, 1, "code_similarity"),
+         ["a.txt", "b.txt"], 0.91, 1, "code_similarity", 0),
     ]
     fake_conn = MagicMock()
     fake_conn.cursor.return_value.__enter__.return_value = fake_cursor
@@ -357,3 +357,40 @@ def test_load_db_rehydrates_matched_kgrams_and_sidecar_breakdowns(monkeypatch, t
     assert sidecar is not None
     assert sidecar["excluded_terms"] == ["cmse405"]
     assert sidecar["use_default_exclusions"] is False
+
+
+def test_web_search_history_counts_every_document_over_the_threshold():
+    from src.repository import _summarize
+
+    record = {
+        "scan_uuid": "0f0e0d0c-0000-4000-8000-000000000001",
+        "mode": "web_search",
+        "threshold": 0.7,
+        "pairs": [],
+        "files": [
+            {"file_name": "a.txt", "similarity_index": 0.95},
+            {"file_name": "b.txt", "similarity_index": 0.4},
+            {"file_name": "c.txt", "similarity_index": 0.8},
+        ],
+    }
+    summary = _summarize(record)
+    assert summary["flagged_count"] == 2
+    assert summary["max_score"] == 0.95
+
+
+def test_list_db_uses_document_count_for_web_search_scans(monkeypatch, tmp_path):
+    repo = ScanRepository(json_dir=str(tmp_path))
+    fake_cursor = MagicMock()
+    fake_cursor.fetchall.return_value = [
+        ("0f0e0d0c-0000-4000-8000-000000000002", datetime(2026, 1, 1), 0.7,
+         ["a.txt", "b.txt"], 0.9, 0, "web_search", 2),
+    ]
+    fake_conn = MagicMock()
+    fake_conn.cursor.return_value.__enter__.return_value = fake_cursor
+    monkeypatch.setattr(repo, "_get_connection", lambda: fake_conn)
+    assert repo.list_scans()[0]["flagged_count"] == 2
+
+
+def test_output_dir_env_redirects_default_storage(tmp_path, monkeypatch):
+    monkeypatch.setenv("PLAGCHECK_OUTPUT_DIR", str(tmp_path / "vol"))
+    assert ScanRepository().json_dir == str(tmp_path / "vol" / "scans")

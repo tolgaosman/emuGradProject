@@ -13,7 +13,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PORT=4002 \
     APP_PORT=4002 \
     PLAGCHECK_PUBLIC_DEPLOY=1 \
-    FRONTEND_DIST=/app/frontend/dist
+    FRONTEND_DIST=/app/frontend/dist \
+    PLAGCHECK_OUTPUT_DIR=/app/backend/output \
+    AUDIT_LOG_PATH=/app/backend/output/plagcheck.log
 
 WORKDIR /app
 COPY backend/requirements.txt /app/backend/requirements.txt

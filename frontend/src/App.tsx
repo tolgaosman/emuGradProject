@@ -160,7 +160,7 @@ function App() {
       setConsentOpen(true)
       return
     }
-    if (state.status === 'ready' && state.meta.source === 'sample' && lastSamplePreset) {
+    if (state.status === 'ready' && state.meta.source === 'sample' && lastSamplePreset && files.length === 0) {
       runSample(lastSamplePreset)
       return
     }
@@ -233,7 +233,7 @@ function App() {
     }
   }
 
-  const onShortcut =useEffectEvent((e: KeyboardEvent) => {
+  const onShortcut = useEffectEvent((e: KeyboardEvent) => {
     if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
       e.preventDefault()
       runScan()

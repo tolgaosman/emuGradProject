@@ -10,10 +10,10 @@ from docx import Document as DocxDocument
 
 from .language import is_allowed_for_mode
 
+SAFE_RE = re.compile(r"^[A-Za-z0-9._\-]+$")
 SUPPORTED = {".txt", ".py", ".pdf", ".docx", ".java", ".c", ".h", ".cpp", ".cc", ".hpp"}
 MAX_BYTES = 10 * 1024 * 1024
 MAX_FILES = 50
-SAFE_RE = re.compile(r"^[A-Za-z0-9._\-]+$")
 #: Minimum chardet confidence for a non-UTF-8 text file (report §3.2.5);
 #: below it the file is rejected rather than decoded into garbage.
 MIN_ENCODING_CONFIDENCE = 0.75
@@ -23,6 +23,24 @@ logger = logging.getLogger(__name__)
 
 class FileLoadError(Exception):
     """Raised when a file fails ingestion validation or extraction."""
+
+
+def unique_name(name: str, seen: dict[str, int]) -> str:
+    """Disambiguate a repeated display name as `stem (2).ext`, `stem (3).ext`, ...
+
+    Every name handed out is recorded in `seen`, so a generated `a (2).txt`
+    can never collide with an uploaded file that already has that name.
+    """
+    occurrence = seen.get(name, 0)
+    seen[name] = occurrence + 1
+    if not occurrence:
+        return name
+    stem, ext = os.path.splitext(name)
+    number = occurrence + 1
+    while (candidate := f"{stem} ({number}){ext}") in seen:
+        number += 1
+    seen[candidate] = 1
+    return candidate
 
 
 class FileLoader:
@@ -74,13 +92,7 @@ class FileLoader:
         out: dict[str, str] = {}
         counts: dict[str, int] = {}
         for path in paths:
-            base = os.path.basename(path)
-            occurrence = counts.get(base, 0)
-            counts[base] = occurrence + 1
-            if occurrence:
-                stem, ext = os.path.splitext(base)
-                base = f"{stem} ({occurrence + 1}){ext}"
-            out[base] = self.load(path, mode)
+            out[unique_name(os.path.basename(path), counts)] = self.load(path, mode)
         return out
 
     def _validate(self, path: str, mode: str | None, label: str) -> None:

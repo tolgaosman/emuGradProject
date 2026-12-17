@@ -89,6 +89,8 @@ Configuration lives in `backend/.env`:
 | `TAVILY_API_KEY`     | — (optional)        | Enables Web Search workspace when set   |
 | `WEB_SEARCH_MAX_QUERIES` | `20`            | Max distinctive sentences per web scan  |
 | `WEB_SEARCH_CACHE_TTL_S` | `86400`        | Tavily response cache lifetime (s); `0` disables it |
+| `PLAGCHECK_OUTPUT_DIR` | `<repo>/output`  | Where scan records, the web cache and sidecars are written |
+| `AUDIT_LOG_PATH`     | `backend/plagcheck.log` | Fallback audit log used when PostgreSQL is down |
 | `APP_USERNAME` / `APP_PASSWORD` | — (optional) | Enables HTTP Basic Auth on public hosts |
 
 **Exclusion list:** `backend/config/exclusions.txt` holds the academic/
@@ -278,8 +280,10 @@ Flask API from a single Gunicorn container on port `4002` (with
 `PLAGCHECK_PUBLIC_DEPLOY=1`).
 
 - **Persistent storage:** Mount a persistent volume to `/app/backend/output`
-  in Coolify so saved JSON scan records, raw-text sidecars, and audit logs
-  survive container redeploys (or configure PostgreSQL via `DB_*` env vars).
+  in Coolify so saved JSON scan records, raw-text sidecars, the web-search
+  cache and audit logs survive container redeploys (or configure PostgreSQL
+  via `DB_*` env vars). The image points `PLAGCHECK_OUTPUT_DIR` and
+  `AUDIT_LOG_PATH` at that folder.
 - **Access protection & HTTPS (required for Web Search):** On public
   deployments (`PLAGCHECK_PUBLIC_DEPLOY=1`), **Web Search stays disabled until
   `APP_PASSWORD` is configured** (enabling HTTP Basic Auth on all routes except

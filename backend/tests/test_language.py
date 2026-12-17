@@ -105,3 +105,35 @@ def test_detect_language_ambiguous_returns_zero_confidence():
     """Plain English prose has none of the code signatures."""
     lang, confidence = detect_language("The weather today is quite pleasant and sunny.")
     assert confidence == 0.0
+
+
+def test_apostrophe_in_a_comment_does_not_swallow_the_code():
+    """A lone `'` inside `// it's` must not be read as the start of a char literal."""
+    from src.language import blank_comments_and_strings
+
+    code = "// it's a helper\nint add(int a, int b) { return a + b; }\nchar c = 'x';\n"
+    stripped = strip_comments_and_strings(code, "c")
+    assert "int add(int a, int b)" in stripped
+    assert "return a + b" in stripped
+    assert "it's" not in stripped
+    blanked = blank_comments_and_strings(code, "c")
+    assert len(blanked) == len(code)
+    assert "int add(int a, int b)" in blanked
+
+
+def test_comment_marker_inside_a_string_is_not_a_comment():
+    code = 'printf("http://x.com"); int y = 2;\n'
+    stripped = strip_comments_and_strings(code, "c")
+    assert "int y = 2;" in stripped
+    assert "x.com" not in stripped
+
+
+def test_block_comment_spanning_lines_is_removed_but_offsets_survive_blanking():
+    from src.language import blank_comments_and_strings
+
+    code = "int a; /* it's\n multi */ int b;\n"
+    assert "multi" not in strip_comments_and_strings(code, "java")
+    blanked = blank_comments_and_strings(code, "java")
+    assert len(blanked) == len(code)
+    assert blanked.count("\n") == code.count("\n")
+    assert "int b;" in blanked

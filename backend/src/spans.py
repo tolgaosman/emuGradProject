@@ -11,6 +11,7 @@ import copy
 import io
 import re
 import tokenize as py_tokenize
+from collections import Counter
 from tokenize import TokenError
 
 from .language import CODE_LANGUAGES, blank_comments_and_strings
@@ -380,7 +381,8 @@ def model_spans(
 
     jaccard = _shared_term_spans(tokens_a, tokens_b, shared)
 
-    weights = {t: stems_a.count(t) * stems_b.count(t) for t in shared}
+    count_a, count_b = Counter(stems_a), Counter(stems_b)
+    weights = {t: count_a[t] * count_b[t] for t in shared}
     budget, kept, running = sum(weights.values()) * _COSINE_MASS, set(), 0
     for term, weight in sorted(weights.items(), key=lambda kv: (-kv[1], kv[0])):
         if running >= budget:

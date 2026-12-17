@@ -5,14 +5,20 @@ import io
 import numpy as np
 
 
+def _spreadsheet_safe(cell: str) -> str:
+    """Neutralize a name that a spreadsheet would run as a formula (`=cmd|...`)."""
+    return "'" + cell if cell[:1] in ("=", "+", "-", "@", "\t", "\r") else cell
+
+
 class ComparisonMatrix:
-    """A symmetric float32 similarity matrix over a batch of files."""
+    """A symmetric float64 similarity matrix over a batch of files."""
 
     def __init__(self, file_names: list[str]):
         """Initialize an n x n matrix (diagonal = 1.0) for `file_names`."""
         self.names = file_names
         self.n = len(file_names)
-        self.matrix = np.ones((self.n, self.n), dtype=np.float32)
+        # float64: float32 stores 0.70 as 0.699999988, which would not meet a 0.70 threshold.
+        self.matrix = np.ones((self.n, self.n), dtype=np.float64)
 
     def set(self, i: int, j: int, score: float) -> None:
         """Set the similarity score for pair (i, j), mirrored to (j, i)."""
@@ -36,8 +42,9 @@ class ComparisonMatrix:
         """
         buf = io.StringIO()
         writer = csv.writer(buf, lineterminator="\n")
-        writer.writerow([""] + self.names)
-        for i, name in enumerate(self.names):
+        safe = [_spreadsheet_safe(n) for n in self.names]
+        writer.writerow([""] + safe)
+        for i, name in enumerate(safe):
             writer.writerow([name] + [f"{self.matrix[i, j]:.4f}" for j in range(self.n)])
         return buf.getvalue().rstrip("\n")
 
