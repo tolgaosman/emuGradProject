@@ -6,6 +6,14 @@ import { ChevronIcon, DownloadIcon } from '../icons'
 
 export type ExportKind = 'pdf' | 'xlsx' | 'heatmap'
 
+export interface CustomExportItem {
+  id: string
+  label: string
+  detail: string
+  busy?: boolean
+  onSelect: () => void
+}
+
 const ITEMS: readonly { kind: ExportKind; label: string; detail: string }[] = [
   { kind: 'pdf', label: 'Full report', detail: 'PDF · summary & highlights' },
   { kind: 'xlsx', label: 'Excel report', detail: 'XLSX · pairs, matrix & files' },
@@ -16,10 +24,20 @@ interface ExportMenuProps {
   onExport: (kind: ExportKind) => void
   busy: ExportKind | null
   kinds?: readonly ExportKind[]
+  customItems?: readonly CustomExportItem[]
 }
 
-export function ExportMenu({ onExport, busy, kinds }: ExportMenuProps) {
-  const visibleItems = kinds ? ITEMS.filter((item) => kinds.includes(item.kind)) : ITEMS
+export function ExportMenu({ onExport, busy, kinds, customItems }: ExportMenuProps) {
+  const menuItems: readonly CustomExportItem[] =
+    customItems ??
+    (kinds ? ITEMS.filter((item) => kinds.includes(item.kind)) : ITEMS).map((item) => ({
+      id: item.kind,
+      label: item.label,
+      detail: item.detail,
+      busy: busy === item.kind,
+      onSelect: () => onExport(item.kind),
+    }))
+  const anyBusy = busy !== null || menuItems.some((item) => item.busy)
   const [open, setOpen] = useState(false)
   const rootRef = useRef<HTMLDivElement>(null)
   const buttonRef = useRef<HTMLButtonElement>(null)
@@ -84,23 +102,23 @@ export function ExportMenu({ onExport, busy, kinds }: ExportMenuProps) {
             exit={{ opacity: 0, y: -4, scale: 0.98, transition: { duration: 0.12 } }}
             transition={{ duration: 0.18, ease: EASE_OUT }}
           >
-            {visibleItems.map((item, i) => (
+            {menuItems.map((item, i) => (
               <button
-                key={item.kind}
+                key={item.id}
                 ref={(el) => {
                   itemRefs.current[i] = el
                 }}
                 type="button"
                 role="menuitem"
                 className="menu-item"
-                disabled={busy !== null}
+                disabled={anyBusy}
                 onClick={() => {
-                  onExport(item.kind)
+                  item.onSelect()
                   close()
                 }}
               >
                 <span className="menu-item-label">{item.label}</span>
-                <span className="menu-item-detail">{busy === item.kind ? 'Preparing…' : item.detail}</span>
+                <span className="menu-item-detail">{item.busy ? 'Preparing…' : item.detail}</span>
               </button>
             ))}
           </motion.div>

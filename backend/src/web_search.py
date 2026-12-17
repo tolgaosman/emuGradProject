@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import html
 import http.client
 import json
 import math
@@ -24,6 +25,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 
 from . import paths
+from .preprocessor import fold_text
 from .reporter import _merge_spans, is_identical_text, matched_spans
 from .similarity_index import (
     DEFAULT_MIN_MATCH_WORDS,
@@ -56,14 +58,40 @@ DEFAULT_CACHE_TTL_S = 86_400.0
 #: (live search is non-deterministic) and does not spend API quota. Shared across
 #: gunicorn workers because it lives on the filesystem.
 _CACHE_DIR: str | None = None  # tests override; default is `<output dir>/web_cache`
+_CACHE_VERSION = "v2"
 _SEARCH_DEPTH = "basic"
 _RESULTS_PER_QUERY = 5
 
 _MAX_QUERY_WORDS = 28
 _MAX_QUERY_CHARS = 260
-_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n+")
+_QUERY_WINDOW_STRIDE = 22
+_MAX_FOLLOWUP_WORDS = 12
+_MAX_FOLLOWUP_CHARS = 140
+_MIN_THIN_SHARED_STEMS = 4
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
+_PARAGRAPH_SPLIT_RE = re.compile(r"\r?\n[ \t]*\r?\n+")
+_LINEBREAK_HYPHEN_RE = re.compile(r"([^\W\d_])-\r?\n[ \t]*([^\W\d_])")
 _WORD_RE = re.compile(r"\w+")
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
+_ZERO_WIDTH_RE = re.compile(r"[\u00ad\u200b\u200c\u200d\ufeff]")
+_HTML_BLOCK_DROP_RE = re.compile(r"<(script|style)\b[^>]*>.*?</\1>", re.I | re.S)
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+_MD_IMAGE_RE = re.compile(r"!\[[^\]]*\]\((?:[^()]+|\([^()]*\))*\)")
+_MD_LINK_RE = re.compile(
+    r"\[((?:[^\[\]]|\[[^\[\]]*\])+)\]\((?:[^()\s]+|\([^()\s]*\))+(?:\s+[\"'][^\"']*[\"'])?\)"
+)
+_CITATION_BRACKET_RE = re.compile(
+    r"\[\s*(?:\d+(?:\s*[,–\-]\s*\d+)*|edit|citation needed"
+    r"|kaynak belirtilmeli|değiştir[^\]]*)\s*\]",
+    re.I,
+)
+_BULLET_LINE_RE = re.compile(r"^(?:[-•*]|\d{1,3}[.)])\s+")
+_ABBREVIATIONS = frozenset({
+    "a.ş.", "t.c.", "prof.", "dr.", "doç.", "yrd.", "öğr.", "gör.", "av.", "müh.",
+    "vb.", "vs.", "bkz.", "örn.", "yy.", "s.", "c.", "no.", "mr.", "mrs.", "ms.",
+    "st.", "jr.", "sr.", "inc.", "ltd.", "co.", "corp.", "fig.", "eq.", "vol.",
+    "pp.", "al.", "e.g.", "i.e.", "u.s.", "u.k.",
+})
 
 
 class WebSearchError(Exception):
@@ -142,7 +170,7 @@ def _cache_dir() -> str:
 
 
 def _cache_path(query: str) -> str:
-    key = f"{query}|{_RESULTS_PER_QUERY}|{_SEARCH_DEPTH}"
+    key = f"{_CACHE_VERSION}|{query}|{_RESULTS_PER_QUERY}|{_SEARCH_DEPTH}"
     return os.path.join(_cache_dir(), hashlib.sha256(key.encode("utf-8")).hexdigest() + ".json")
 
 
@@ -241,14 +269,85 @@ def _clean_text(value: str | None, limit: int = 0) -> str:
     return cleaned
 
 
-def _trim_query(sentence: str) -> str:
+def normalize_web_source_text(raw: str, *, strip_citations: bool = False) -> str:
+    """Clean scraped Markdown/HTML from Tavily into prose suitable for k-gram matching.
+
+    Tavily `raw_content` embeds Markdown links (`[İstanbul](https://...)`), images,
+    HTML fragments, and wiki footnote links (`[[8]](#cite_note-8)`). Left intact,
+    every link injects URL tokens (`https`, `wiki`, `cite_note`) between adjacent
+    words and shatters 5-gram continuity.
+    """
+    if not raw:
+        return ""
+    text = _ZERO_WIDTH_RE.sub("", raw)
+    text = _HTML_BLOCK_DROP_RE.sub(" ", text)
+    text = _MD_IMAGE_RE.sub(" ", text)
+    for _ in range(3):
+        unwrapped = _MD_LINK_RE.sub(r"\1", text)
+        if unwrapped == text:
+            break
+        text = unwrapped
+    text = html.unescape(_HTML_TAG_RE.sub(" ", text))
+    if strip_citations:
+        text = _CITATION_BRACKET_RE.sub(" ", text)
+    return text
+
+
+def _trim_query(
+    sentence: str, max_words: int = _MAX_QUERY_WORDS, max_chars: int = _MAX_QUERY_CHARS
+) -> str:
     words = sentence.split()
-    if len(words) > _MAX_QUERY_WORDS:
-        words = words[:_MAX_QUERY_WORDS]
+    if len(words) > max_words:
+        words = words[:max_words]
     trimmed = " ".join(words).strip()
-    if len(trimmed) > _MAX_QUERY_CHARS:
-        trimmed = trimmed[:_MAX_QUERY_CHARS].rsplit(" ", 1)[0].strip()
+    if len(trimmed) > max_chars:
+        trimmed = trimmed[:max_chars].rsplit(" ", 1)[0].strip()
     return trimmed
+
+
+def _ends_with_abbreviation(fragment: str) -> bool:
+    tail = fragment.rstrip().rsplit(None, 1)[-1] if fragment.strip() else ""
+    if not tail:
+        return False
+    lowered = fold_text(tail.lstrip("(\"'["))
+    if lowered in _ABBREVIATIONS:
+        return True
+    # Single-letter initials (`A.`, `M.`) or multi-dot acronyms (`A.Ş.`, `U.S.A.`).
+    return bool(re.fullmatch(r"(?:[^\W\d_]\.){1,4}", lowered))
+
+
+def _split_prose_sentences(text: str) -> list[str]:
+    """Segment prose into sentences, tolerating PDF soft line-wraps and abbreviations."""
+    joined = _LINEBREAK_HYPHEN_RE.sub(r"\1\2", text)
+    sentences: list[str] = []
+    for para in _PARAGRAPH_SPLIT_RE.split(joined):
+        lines = [ln.strip() for ln in para.splitlines() if ln.strip()]
+        if not lines:
+            continue
+        logical_blocks: list[str] = [lines[0]]
+        for ln in lines[1:]:
+            if _BULLET_LINE_RE.match(ln):
+                logical_blocks.append(ln)
+            else:
+                logical_blocks[-1] = f"{logical_blocks[-1]} {ln}"
+
+        for block in logical_blocks:
+            parts = _SENTENCE_SPLIT_RE.split(block)
+            buf = ""
+            for part in parts:
+                piece = part.strip()
+                if not piece:
+                    continue
+                if not buf:
+                    buf = piece
+                elif _ends_with_abbreviation(buf):
+                    buf = f"{buf} {piece}"
+                else:
+                    sentences.append(buf)
+                    buf = piece
+            if buf:
+                sentences.append(buf)
+    return sentences
 
 
 def select_distinctive_queries(
@@ -257,23 +356,38 @@ def select_distinctive_queries(
     max_queries: int = DEFAULT_MAX_QUERIES,
     min_match_words: int = DEFAULT_MIN_MATCH_WORDS,
 ) -> tuple[list[str], int, float]:
-    """Select up to `max_queries` distinctive sentences spread across `text`.
+    """Select up to `max_queries` distinctive sentences/windows spread across `text`.
 
     Returns `(queries, candidate_sentences_total, sampled_char_ratio)`.
     """
     budget = max(MIN_MAX_QUERIES, min(MAX_MAX_QUERIES, int(max_queries)))
     min_words = max(6, min(min_match_words, 12)) if min_match_words > 0 else 6
 
-    raw_sentences = [s.strip() for s in _SENTENCE_SPLIT_RE.split(text) if s.strip()]
+    raw_sentences = _split_prose_sentences(text)
+    expanded_units: list[str] = []
+    for sent in raw_sentences:
+        words = sent.split()
+        if len(words) <= _MAX_QUERY_WORDS + min_words:
+            expanded_units.append(sent)
+            continue
+        start = 0
+        while start < len(words):
+            window_words = words[start : start + _MAX_QUERY_WORDS]
+            if len(_WORD_RE.findall(" ".join(window_words))) >= min_words:
+                expanded_units.append(" ".join(window_words))
+            if start + _MAX_QUERY_WORDS >= len(words):
+                break
+            start += _QUERY_WINDOW_STRIDE
+
     candidates: list[tuple[int, float, str]] = []
     seen_norm: set[str] = set()
 
-    for idx, sent in enumerate(raw_sentences):
+    for idx, sent in enumerate(expanded_units):
         words = _WORD_RE.findall(sent)
         if len(words) < min_words:
             continue
         query = _trim_query(sent)
-        norm = " ".join(query.lower().split())
+        norm = " ".join(fold_text(query).split())
         if not norm or norm in seen_norm:
             continue
         seen_norm.add(norm)
@@ -511,24 +625,26 @@ def build_attributed_passages(sources: list[dict]) -> list[dict]:
 
 
 def merge_adjacent_passages(text: str, passages: list[dict]) -> list[dict]:
-    """Fuse passages separated only by punctuation/whitespace into single blocks.
+    """Fuse passages that carry the same sources and have only punctuation/space between them.
 
-    Sources rarely cover exactly the same range, so one paragraph can split
-    into dozens of tiny passages that each get their own `[1, 2, 5]` tag.
-    Joining neighbours with no word between them keeps the page readable; the
-    merged block lists every source of the pieces it absorbed.
+    Passages with *different* `source_numbers` (e.g. `[1]` vs `[1, 2]`) stay separate
+    so per-sentence source attribution created by `build_attributed_passages` is not
+    smeared across an entire paragraph.
     """
     merged: list[dict] = []
     for passage in sorted(passages, key=lambda p: (int(p["start"]), int(p["end"]))):
         start, end = int(passage["start"]), int(passage["end"])
-        numbers = set(passage.get("source_numbers") or [])
-        if merged and not _WORD_RE.search(text[merged[-1]["end"] : start]):
+        numbers = sorted(set(passage.get("source_numbers") or []))
+        if (
+            merged
+            and merged[-1]["source_numbers"] == numbers
+            and not _WORD_RE.search(text[merged[-1]["end"] : start])
+        ):
             last = merged[-1]
             last["end"] = max(last["end"], end)
-            last["source_numbers"] = sorted(set(last["source_numbers"]) | numbers)
         else:
             merged.append(
-                {"id": passage["id"], "start": start, "end": end, "source_numbers": sorted(numbers)}
+                {"id": passage["id"], "start": start, "end": end, "source_numbers": numbers}
             )
     return merged
 
@@ -552,8 +668,10 @@ def _append_source_hit(by_url: dict[str, dict], hit: dict) -> None:
             "texts": [text],
             "total_chars": len(text),
             "has_full": bool(hit.get("full")),
+            "hit_count": 1,
         }
         return
+    existing["hit_count"] = existing.get("hit_count", 1) + 1
     existing["has_full"] = existing.get("has_full", False) or bool(hit.get("full"))
     remaining = MAX_SOURCE_TEXT_CHARS - existing["total_chars"]
     if remaining > 0 and text not in existing["texts"]:
@@ -672,12 +790,23 @@ def _match_one_source(
     entry: dict, doc_text: str, preprocessor, min_match_words: int
 ) -> dict | None:
     combined_web_text = "\n\n".join(entry["texts"])[:MAX_SOURCE_TEXT_CHARS]
-    spans_doc, _ = matched_spans(
-        doc_text, combined_web_text, "text", "text", preprocessor
-    )
-    if not is_identical_text(doc_text, combined_web_text):
-        spans_doc = filter_by_word_count(doc_text, spans_doc, min_match_words)
-    merged = _merge_spans(spans_doc)
+    unlinked = normalize_web_source_text(combined_web_text, strip_citations=False)
+    citation_free = normalize_web_source_text(combined_web_text, strip_citations=True)
+
+    candidates = [unlinked]
+    if citation_free != unlinked:
+        candidates.append(citation_free)
+
+    collected_spans: list[tuple[int, int]] = []
+    for web_variant in candidates:
+        if not web_variant.strip():
+            continue
+        spans_doc, _ = matched_spans(doc_text, web_variant, "text", "text", preprocessor)
+        if not is_identical_text(doc_text, web_variant):
+            spans_doc = filter_by_word_count(doc_text, spans_doc, min_match_words)
+        collected_spans.extend(spans_doc)
+
+    merged = _merge_spans(collected_spans)
     if not merged:
         return None
     coverage = _coverage_ratio(doc_text, merged)
@@ -694,22 +823,44 @@ def _match_one_source(
 
 
 def _enrich_thin_sources(
-    by_url: dict[str, dict], matched: list[dict], extract, attempted: set[str]
+    by_url: dict[str, dict],
+    matched: list[dict],
+    extract,
+    attempted: set[str],
+    *,
+    uncovered_stems: set[str] | None = None,
+    preprocessor=None,
 ) -> int:
-    """Replace snippet-only text of matched sources with full page text via `extract`.
+    """Replace snippet-only text of matched/promising sources with full page text via `extract`.
 
     Best-effort: any failure leaves the sources as they were. Each URL is tried
-    at most once per scan (`attempted`). Returns how many sources gained text.
+    at most once per scan (`attempted`). When `uncovered_stems` is supplied, thin
+    search hits whose snippet was chopped by `...` (so it missed an 8-word run)
+    but shares distinctive vocabulary with uncovered document text are also queued.
     """
-    thin: list[tuple[int, str]] = []
+    matched_keys: set[str] = set()
+    thin: list[tuple[int, int, str]] = []
     for src in matched:
         key = canonical_url_key(src["url"])
+        matched_keys.add(key)
         entry = by_url.get(key)
         if entry is None or entry.get("has_full") or key in attempted:
             continue
-        thin.append((src["_chars"], key))
-    thin.sort(key=lambda item: (-item[0], item[1]))
-    keys = [key for _, key in thin[:MAX_EXTRACT_URLS]]
+        thin.append((1, src["_chars"], key))
+
+    if uncovered_stems and preprocessor is not None:
+        for key, entry in by_url.items():
+            if key in matched_keys or entry.get("has_full") or key in attempted:
+                continue
+            sample = normalize_web_source_text("\n".join(entry["texts"]), strip_citations=True)
+            tokens, _ = preprocessor.process(sample, language="text")
+            shared_count = len(set(tokens) & uncovered_stems)
+            if shared_count >= _MIN_THIN_SHARED_STEMS:
+                score = shared_count * 10 + int(entry.get("hit_count", 1))
+                thin.append((0, score, key))
+
+    thin.sort(key=lambda item: (-item[0], -item[1], item[2]))
+    keys = [key for _, _, key in thin[:MAX_EXTRACT_URLS]]
     if not keys:
         return 0
     attempted.update(keys)
@@ -724,8 +875,11 @@ def _enrich_thin_sources(
         if not text:
             continue
         entry = by_url[key]
-        kept = [t for t in entry["texts"] if t not in text]
-        entry["texts"] = [text, *kept]
+        if len(text) >= entry["total_chars"]:
+            entry["texts"] = [text]
+        else:
+            kept = [t for t in entry["texts"] if t not in text]
+            entry["texts"] = [text, *kept]
         entry["total_chars"] = sum(len(t) for t in entry["texts"])
         entry["has_full"] = True
         enriched += 1
@@ -738,16 +892,15 @@ def select_followup_queries(
     budget: int,
     min_match_words: int = DEFAULT_MIN_MATCH_WORDS,
 ) -> list[str]:
-    """Build exact-phrase queries for stretches of `text` no source has matched yet.
+    """Build concise exact-phrase queries for stretches of `text` no source has matched yet.
 
-    Tavily returns different results (and different amounts of page text) from
-    run to run, so a stretch missed by its first query often turns up on a
-    second, differently worded one. The largest gaps are searched first; the
-    returned queries are in document order. Fully covered text yields none.
+    Caps phrase length to `_MAX_FOLLOWUP_WORDS` (12 words) and stops at sentence
+    boundaries once the minimum word count is met so search engines can match the
+    exact quoted clause reliably.
     """
     if budget <= 0:
         return []
-    floor = max(6, min_match_words)
+    floor = max(6, min(min_match_words, _MAX_FOLLOWUP_WORDS)) if min_match_words > 0 else 6
     gaps: list[tuple[int, int]] = []
     pos = 0
     for start, end in sorted(covered):
@@ -759,22 +912,29 @@ def select_followup_queries(
 
     candidates: list[tuple[int, int, str]] = []
     for g_start, g_end in gaps:
-        chunk = text[g_start:g_end]
+        chunk = _LINEBREAK_HYPHEN_RE.sub(r"\1\2", text[g_start:g_end])
         first_word = _WORD_RE.search(chunk)
         if first_word is None:
             continue
         chunk = chunk[first_word.start() :].replace('"', " ")
+        # Prefer a clean single-sentence clause if the first sentence already meets `floor`.
+        clauses = _split_prose_sentences(chunk)
+        selected_clause = chunk
+        for clause in clauses:
+            if len(_WORD_RE.findall(clause)) >= floor:
+                selected_clause = clause
+                break
         n_words = len(_WORD_RE.findall(chunk))
         if n_words >= floor:
-            candidates.append((n_words, g_start, chunk))
+            candidates.append((n_words, g_start, selected_clause))
 
     candidates.sort(key=lambda c: (-c[0], c[1]))
     chosen = sorted(candidates[:budget], key=lambda c: c[1])
     queries: list[str] = []
     seen: set[str] = set()
     for _, _, chunk in chosen:
-        query = _trim_query(chunk)
-        norm = " ".join(query.lower().split())
+        query = _trim_query(chunk, max_words=_MAX_FOLLOWUP_WORDS, max_chars=_MAX_FOLLOWUP_CHARS)
+        norm = " ".join(fold_text(query).split())
         if query and norm not in seen:
             seen.add(norm)
             queries.append(f'"{query}"')
@@ -831,7 +991,8 @@ def run_web_search(
     memo: dict = {}
     started = time.monotonic()
     overall_deadline = started + budget_s
-    query_deadline = started + (budget_s * 0.85 if budget_s > 2.0 else budget_s * 0.9)
+    query_deadline = started + (budget_s * 0.80 if budget_s > 2.0 else budget_s * 0.88)
+    enrich_deadline = started + (budget_s * 0.94 if budget_s > 2.0 else budget_s * 0.95)
 
     def _invoke(q: str) -> list[dict]:
         if caller is _REAL_QUERY_TAVILY:
@@ -853,16 +1014,17 @@ def run_web_search(
         out: dict[str, str] = {}
         missing: list[str] = []
         for url in urls:
-            cached = _cache_get("extract:" + url)
+            cache_key = "extract:" + canonical_url_key(url)
+            cached = _cache_get(cache_key)
             if cached:
                 out[url] = str(cached[0].get("text") or "")
             else:
                 missing.append(url)
         if missing:
-            req_timeout = max(0.2, min(DEFAULT_TIMEOUT_S * 2, query_deadline - time.monotonic()))
+            req_timeout = max(0.2, min(DEFAULT_TIMEOUT_S * 2, enrich_deadline - time.monotonic()))
             fresh = extract_tavily(missing, api_key, timeout_s=req_timeout)
             for url, text in fresh.items():
-                _cache_put("extract:" + url, [{"text": text}])
+                _cache_put("extract:" + canonical_url_key(url), [{"text": text}])
             out.update(fresh)
         return out
 
@@ -870,11 +1032,33 @@ def run_web_search(
     extract_attempted: set[str] = set()
     extracted_sources = 0
 
+    def _uncovered_stems(matched: list[dict]) -> set[str]:
+        covered = _merge_spans([(int(s), int(e)) for src in matched for s, e in src["spans"]])
+        if _coverage_ratio(doc_text, covered) >= 0.99:
+            return set()
+        pieces: list[str] = []
+        pos = 0
+        for start, end in covered:
+            if start > pos:
+                pieces.append(doc_text[pos:start])
+            pos = max(pos, end)
+        if pos < len(doc_text):
+            pieces.append(doc_text[pos:])
+        tokens, _ = preprocessor.process(" ".join(pieces), language="text")
+        return set(tokens)
+
     def _enrich(matched: list[dict]) -> tuple[list[dict], bool]:
         nonlocal extracted_sources
-        if not can_extract or time.monotonic() >= query_deadline:
+        if not can_extract or time.monotonic() >= enrich_deadline:
             return matched, False
-        gained = _enrich_thin_sources(by_url, matched, _extract, extract_attempted)
+        gained = _enrich_thin_sources(
+            by_url,
+            matched,
+            _extract,
+            extract_attempted,
+            uncovered_stems=_uncovered_stems(matched),
+            preprocessor=preprocessor,
+        )
         extracted_sources += gained
         if not gained:
             return matched, False

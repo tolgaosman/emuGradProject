@@ -377,10 +377,10 @@ def test_cache_ignores_expired_and_corrupt_entries(monkeypatch):
     assert web_search._cache_get("bad") is None
 
 
-def test_merge_adjacent_passages_joins_neighbours_split_only_by_punctuation():
+def test_merge_adjacent_passages_joins_same_source_neighbours_split_only_by_punctuation():
     text = "alpha beta. gamma delta, then a completely unrelated stretch of words epsilon zeta"
     passages = [
-        {"id": 0, "start": 0, "end": 10, "source_numbers": [1]},
+        {"id": 0, "start": 0, "end": 10, "source_numbers": [1, 2]},
         {"id": 1, "start": 12, "end": 24, "source_numbers": [2, 1]},
         {"id": 2, "start": 70, "end": 82, "source_numbers": [3]},
     ]
@@ -390,6 +390,19 @@ def test_merge_adjacent_passages_joins_neighbours_split_only_by_punctuation():
         (70, 82, [3]),
     ]
     assert merged[0]["id"] == 0
+
+
+def test_merge_adjacent_passages_preserves_distinct_source_boundaries():
+    text = "first sentence from source one. second sentence shared by one and two."
+    passages = [
+        {"id": 0, "start": 0, "end": 31, "source_numbers": [1]},
+        {"id": 1, "start": 32, "end": 70, "source_numbers": [1, 2]},
+    ]
+    merged = web_search.merge_adjacent_passages(text, passages)
+    assert [(m["start"], m["end"], m["source_numbers"]) for m in merged] == [
+        (0, 31, [1]),
+        (32, 70, [1, 2]),
+    ]
 
 
 def test_merge_adjacent_passages_keeps_word_separated_passages_apart():
@@ -669,3 +682,160 @@ def test_real_path_caches_extract_results(pre, monkeypatch):
         result = web_search.run_web_search(doc, pre, max_queries=4)
         assert result["overall_similarity"] == 1.0
     assert extract_calls == [["https://thin.test/a"]]
+
+
+# -- Audit regressions: Wikipedia Markdown, Turkish İ, PDF wraps, PDF clipping -
+
+
+def test_wikipedia_markdown_and_turkish_dotted_i_match_near_100_percent(pre):
+    user_doc = (
+        "Galatasaray, İstanbul merkezli Türk profesyonel futbol takımıdır. "
+        "Takım, Galatasaray Spor Kulübü'nün futbol şubesi olarak Ağustos 1911 yılında "
+        "kuruldu ve 1997 tarihide kurulan Galatasaray Sportif Sınai ve Ticari "
+        "Yatırımlar A.Ş. ile şirketleşti.\n"
+        "Galatasaray, Türkiye'de kazandığı 26 kez Süper Lig, 19 kez Türkiye Kupası "
+        "ve 17 kez Süper Kupa şampiyonluğu ile Türkiye'nin en başarılı futbol kulübü "
+        "olmuştur, çünkü bu müsabakalar Türkiye Futbol Federasyonu ve UEFA tarafından "
+        "belirlenen düzenlemelere uygun olarak tanınan ve muhasebe-\nleştirilen "
+        "Türkiye'nin en üst düzey profesyonel ligleri ve kupalarıdır."
+    )
+    tavily_md = (
+        "**Galatasaray**, "
+        "[istanbul](https://tr.wikipedia.org/wiki/Galatasaray_(futbol_tak%C4%B1m%C4%B1)) "
+        "merkezli Türk profesyonel [futbol](https://tr.wikipedia.org/wiki/Futbol) takımıdır. "
+        "Takım, [Galatasaray Spor Kulübü](https://tr.wikipedia.org/wiki/Galatasaray_SK)'nün "
+        "futbol şubesi olarak [Ağustos](https://tr.wikipedia.org/wiki/A%C4%9Fustos) "
+        "[1911](https://tr.wikipedia.org/wiki/1911) yılında kuruldu ve "
+        "[1997](https://tr.wikipedia.org/wiki/1997) tarihide kurulan Galatasaray Sportif "
+        "Sınai ve Ticari Yatırımlar A.Ş. ile şirketleşti.[[6]](#cite_note-6)[[7]](#cite_note-7)\n\n"
+        "Galatasaray, [Türkiye](https://tr.wikipedia.org/wiki/T%C3%BCrkiye)'de kazandığı "
+        "26 kez [Süper Lig](https://tr.wikipedia.org/wiki/S%C3%BCper_Lig), 19 kez "
+        "[Türkiye Kupası](https://tr.wikipedia.org/wiki/T%C3%BCrkiye_Kupas%C4%B1) ve 17 kez "
+        "[Süper Kupa](https://tr.wikipedia.org/wiki/S%C3%BCper_Kupa) şampiyonluğu ile "
+        "Türkiye'nin en başarılı futbol kulübü olmuştur,[[8]](#cite_note-8)[[9]](#cite_note-9) "
+        "çünkü bu müsabakalar [Türkiye Futbol Federasyonu](https://tr.wikipedia.org/wiki/TFF) "
+        "ve [UEFA](https://tr.wikipedia.org/wiki/UEFA)[[11]](#cite_note-11)[[11]](#cite_note-11) "
+        "tarafından belirlenen düzenlemelere uygun olarak tanınan ve "
+        "muhasebeleştirilen[[12]](#cite_note-12) "
+        "Türkiye'nin en üst düzey profesyonel ligleri ve kupalarıdır."
+    )
+    res = web_search.run_web_search(
+        user_doc,
+        pre,
+        query_fn=lambda _q, _k: _page("https://tr.wikipedia.org/wiki/Galatasaray", tavily_md),
+        max_queries=6,
+    )
+    assert res["overall_similarity"] >= 0.95
+
+
+def test_pdf_soft_line_wraps_and_abbreviations_do_not_fragment_sentences(pre):
+    pdf_wrapped = (
+        "Galatasaray Sportif Sınai ve Ticari\n"
+        "Yatırımlar A.Ş. ile şirketleşti ve büyüdü.\n\n"
+        "Prof. Dr. Ahmet Yılmaz tarafından hazırlanan\n"
+        "akademik intihal tespit raporu başarıyla tamamlandı."
+    )
+    queries, total, _ = web_search.select_distinctive_queries(
+        pdf_wrapped, pre, max_queries=5, min_match_words=8
+    )
+    assert total == 2
+    assert any("A.Ş. ile şirketleşti" in q for q in queries)
+    assert any("Prof. Dr. Ahmet Yılmaz" in q for q in queries)
+
+
+def test_ellipsis_chopped_thin_snippet_is_promoted_to_extract(pre):
+    doc = (
+        "Distributed consensus algorithms tolerate node failures across asynchronous "
+        "computer networks through replicated state machines and quorum voting."
+    )
+    chopped_snippet = (
+        "Distributed consensus ... tolerate node failures ... replicated state machines ..."
+    )
+    extracted_urls: list[list[str]] = []
+
+    def extract(urls, _key):
+        extracted_urls.append(list(urls))
+        return {"https://paper.test/consensus": doc}
+
+    res = web_search.run_web_search(
+        doc,
+        pre,
+        query_fn=lambda *_: _thin("https://paper.test/consensus", chopped_snippet),
+        extract_fn=extract,
+        max_queries=2,
+    )
+    assert extracted_urls == [["https://paper.test/consensus"]]
+    assert res["extracted_sources"] == 1
+    assert res["overall_similarity"] == 1.0
+
+
+def test_web_pdf_export_wraps_long_paragraphs_without_clipping():
+    import pymupdf
+
+    from src.pdf_report import build_web_pdf_bytes
+
+    long_para = (
+        "Galatasaray, İstanbul merkezli Türk profesyonel futbol takımıdır. "
+        "Takım, Galatasaray Spor Kulübü futbol şubesi olarak Ağustos 1911 yılında "
+        "kuruldu ve şirketleşerek faaliyetlerini sürdürdü."
+    )
+    pdf = build_web_pdf_bytes(
+        "gs.txt",
+        long_para,
+        {
+            "overall_similarity": 1.0,
+            "sources": [
+                {
+                    "number": 1,
+                    "title": "Vikipedi",
+                    "url": "https://tr.wikipedia.org/wiki/Galatasaray",
+                    "coverage": 1.0,
+                }
+            ],
+            "passages": [{"id": 0, "start": 0, "end": len(long_para), "source_numbers": [1]}],
+            "queries_used": 1,
+            "queries_completed": 1,
+            "followup_queries_completed": 1,
+            "candidate_sentences_total": 1,
+        },
+    )
+    with pymupdf.open("pdf", pdf) as doc:
+        rendered = "\n".join(page.get_text() for page in doc)
+    assert "faaliyetlerini sürdürdü." in rendered
+    assert "(+1 follow-up)" in rendered
+
+
+def test_check_web_disambiguates_duplicate_names_and_hides_temp_paths(client, monkeypatch):
+    monkeypatch.setenv("TAVILY_API_KEY", "tvly-test")
+    monkeypatch.setattr(web_search, "query_tavily", lambda _q, _k: [])
+
+    # Duplicate uploaded filenames are auto-disambiguated rather than rejected with 400.
+    resp = client.post(
+        "/api/check-web",
+        data={
+            "consent": "true",
+            "files": [
+                (io.BytesIO(b"First document text for web search check."), "essay.txt"),
+                (io.BytesIO(b"Second document text for web search check."), "essay.txt"),
+            ],
+        },
+        content_type="multipart/form-data",
+    )
+    assert resp.status_code == 200
+    names = [d["name"] for d in resp.get_json()["web_documents"]]
+    assert names == ["essay.txt", "essay (2).txt"]
+
+    # Empty/corrupt upload error messages must show display_name, never the sandbox path.
+    bad = client.post(
+        "/api/check-web",
+        data={
+            "consent": "true",
+            "files": [(io.BytesIO(b""), "empty_doc.txt")],
+        },
+        content_type="multipart/form-data",
+    )
+    assert bad.status_code == 400
+    err_msg = bad.get_json()["error"]
+    assert "empty_doc.txt" in err_msg
+    assert "plagcheck_web_" not in err_msg
+    assert "web_0" not in err_msg

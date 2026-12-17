@@ -12,7 +12,7 @@ from urllib.parse import quote
 from .engine import ALGORITHMS_BY_MODE
 from .language import MODES, is_allowed_for_mode, language_for_extension
 from .loader import MAX_BYTES, FileLoader, FileLoadError, unique_name
-from .preprocessor import Preprocessor
+from .preprocessor import Preprocessor, fold_text
 from .similarity_index import DEFAULT_MIN_MATCH_WORDS
 
 #: Report UC-03: the threshold is a fraction strictly inside (0, 1).
@@ -97,9 +97,9 @@ def parse_excluded_terms(raw: str | list | None) -> tuple[str, ...]:
     if not raw:
         return ()
     if isinstance(raw, list):
-        items = [str(x).strip().lower() for x in raw]
+        items = [fold_text(str(x).strip()) for x in raw]
     else:
-        items = [part.strip().lower() for part in re.split(r"[,\n;]+", str(raw))]
+        items = [fold_text(part.strip()) for part in re.split(r"[,\n;]+", str(raw))]
     cleaned = [t for t in items if t][:MAX_CUSTOM_EXCLUSIONS]
     return tuple(dict.fromkeys(cleaned))
 

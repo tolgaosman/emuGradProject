@@ -17,7 +17,7 @@ from werkzeug.exceptions import HTTPException
 from src.audit import AuditLogger
 from src.engine import ALGORITHMS_BY_MODE, ScanEngine, ScanResult
 from src.language import MODES, detect_language, is_allowed_for_mode
-from src.loader import MAX_BYTES, MAX_FILES, FileLoader, FileLoadError
+from src.loader import MAX_BYTES, MAX_FILES, FileLoader, FileLoadError, unique_name
 from src.matrix import ComparisonMatrix
 from src.models import ASTModel, CosineModel, JaccardModel, WinnowingModel
 from src.preprocessor import Preprocessor, load_raw_exclusion_terms
@@ -538,8 +538,8 @@ def api_check_web():
         if not 1 <= max_queries <= 30:
             raise _reject("max_queries must be between 1 and 30.", "invalid_max_queries", 400)
 
-    names = [_display_name(u.filename) for u in uploads]
-    for display in names:
+    raw_names = [_display_name(u.filename) for u in uploads]
+    for display in raw_names:
         ext = os.path.splitext(display)[1].lower()
         if not display or not is_allowed_for_mode(ext, "text_similarity"):
             raise _reject(
@@ -547,8 +547,8 @@ def api_check_web():
                 "unsupported_file_type",
                 400,
             )
-    if len(set(names)) != len(names):
-        raise _reject("Each document needs a unique file name.", "duplicate_file_name", 400)
+    seen_names: dict[str, int] = {}
+    names = [unique_name(d, seen_names) for d in raw_names]
 
     scan_uuid = str(uuid.uuid4())
     started = time.perf_counter()
@@ -574,7 +574,9 @@ def api_check_web():
             upload.save(staged_path)
             size_bytes = os.path.getsize(staged_path)
             try:
-                raw_text = FileLoader().load(staged_path, mode="text_similarity")
+                raw_text = FileLoader().load(
+                    staged_path, mode="text_similarity", display_name=display
+                )
             except FileLoadError as exc:
                 audit.log(
                     "FILE_REJECTED",

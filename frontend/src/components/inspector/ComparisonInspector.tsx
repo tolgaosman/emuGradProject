@@ -82,10 +82,12 @@ export function ComparisonInspector({
   const current = resolved?.key === requestKey ? resolved : null
   const data = current?.state === 'ready' ? current.data : null
   const isLoading = current === null
+  const effectiveView: Algorithm =
+    view === 'ast' && data !== null && data.algorithm_scores?.ast == null ? 'auto' : view
 
   const { spansA, spansB, matchIds } = useMemo(() => {
     if (!data) return { spansA: [] as TaggedSpan[], spansB: [] as TaggedSpan[], matchIds: [] as number[] }
-    const modelView = view !== 'auto' ? data.model_spans?.[view] : undefined
+    const modelView = effectiveView !== 'auto' ? data.model_spans?.[effectiveView] : undefined
     if (modelView) {
       const tag = (ranges: [number, number][], offset: number): TaggedSpan[] =>
         ranges.map(([start, end], i) => ({ id: offset + i, start, end }))
@@ -118,7 +120,7 @@ export function ComparisonInspector({
       spansB: fallbackB,
       matchIds: Array.from({ length: count }, (_, i) => i),
     }
-  }, [data, view])
+  }, [data, effectiveView])
 
   const activeMatchId = matchCursor.key === requestKey ? matchCursor.id : null
   const syncNonce = matchCursor.key === requestKey ? matchCursor.nonce : 0
@@ -156,7 +158,7 @@ export function ComparisonInspector({
   })
 
   const identical = isIdentical(row.score, row.identical)
-  const noEvidence = data !== null && view === 'auto' && spansA.length === 0 && spansB.length === 0
+  const noEvidence = data !== null && effectiveView === 'auto' && spansA.length === 0 && spansB.length === 0
   const matchedKgrams = data?.matched_kgrams ?? row.matchedKgrams
   const activePos = activeMatchId !== null ? matchIds.indexOf(activeMatchId) : -1
 
@@ -288,7 +290,7 @@ export function ComparisonInspector({
         </header>
 
         {data?.algorithm_scores && (
-          <AlgorithmStrip scores={data.algorithm_scores} active={view} onSelect={setView} />
+          <AlgorithmStrip scores={data.algorithm_scores} active={effectiveView} onSelect={setView} />
         )}
 
         {data && noEvidence && row.score > 0 && (

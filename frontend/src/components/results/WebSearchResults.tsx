@@ -5,17 +5,20 @@ import { useToast } from '../../hooks/useToast'
 import { formatDuration, formatPercent, pluralize, stem } from '../../lib/format'
 import { mergeAdjacentPassages } from '../../lib/passages'
 import { isFlagged, riskBand } from '../../lib/risk'
+import { RefreshIcon } from '../icons'
 import { DocumentPane } from '../inspector/DocumentPane'
 import type { TaggedSpan } from '../inspector/DocumentPane'
 import { ExportMenu } from './ExportMenu'
-import type { ExportKind } from './ExportMenu'
+import type { CustomExportItem, ExportKind } from './ExportMenu'
 import { ReviewFlag, RiskPill } from './RiskPill'
 
 interface WebSearchResultsProps {
   result: CheckResponse
   threshold: number
+  settingsChanged: boolean
   exportBusy: ExportKind | null
   onExport: (kind: ExportKind) => void
+  onRerun: () => void
   onNewScan: () => void
 }
 
@@ -43,30 +46,54 @@ function documentsOf(result: CheckResponse): WebDocument[] {
 export function WebSearchResults({
   result,
   threshold,
+  settingsChanged,
   exportBusy,
   onExport,
+  onRerun,
   onNewScan,
 }: WebSearchResultsProps) {
   const documents = useMemo(() => documentsOf(result), [result])
   const [activeName, setActiveName] = useState<string | null>(null)
   const multi = documents.length > 1
   const active = multi ? documents.find((d) => d.name === activeName) : documents[0]
-  const overall = Math.max(0, ...documents.map((d) => d.web_search.overall_similarity))
-  const sourceTotal = documents.reduce((sum, d) => sum + d.web_search.sources.length, 0)
+  // With a document open, the header describes that document; otherwise the highest one.
+  const overall = multi && active
+    ? active.web_search.overall_similarity
+    : Math.max(0, ...documents.map((d) => d.web_search.overall_similarity))
+  const sourceTotal = multi && active
+    ? active.web_search.sources.length
+    : documents.reduce((sum, d) => sum + d.web_search.sources.length, 0)
   const flagged = isFlagged(overall, threshold)
   const toast = useToast()
   const [documentBusy, setDocumentBusy] = useState(false)
 
-  const exportPdf = () => {
-    if (!multi || !active) {
-      onExport('pdf')
-      return
-    }
+  const exportSingleDocPdf = () => {
+    if (!active) return
     setDocumentBusy(true)
     downloadFile(exportUrls.pdf(result.scan_id, active.name), `Web Similarity Report - ${stem(active.name)}.pdf`)
       .catch((err: unknown) => toast.show(err instanceof Error ? err.message : 'PDF export failed.', 'error'))
       .finally(() => setDocumentBusy(false))
   }
+
+  const customPdfItems: readonly CustomExportItem[] | undefined =
+    multi && active
+      ? [
+          {
+            id: 'pdf-doc',
+            label: 'This document',
+            detail: `PDF · ${active.name}`,
+            busy: documentBusy,
+            onSelect: exportSingleDocPdf,
+          },
+          {
+            id: 'pdf-all',
+            label: 'All documents',
+            detail: `PDF · ${pluralize(documents.length, 'document')} combined`,
+            busy: exportBusy === 'pdf',
+            onSelect: () => onExport('pdf'),
+          },
+        ]
+      : undefined
 
   return (
     <div className="results web-results">
@@ -79,17 +106,24 @@ export function WebSearchResults({
           {flagged && <ReviewFlag />}
           <span className="web-summary-meta">
             Web Search
-            {documents.length > 1 && ` · ${pluralize(documents.length, 'document')} (highest shown)`} ·{' '}
+            {multi && !active && ` · ${pluralize(documents.length, 'document')} (highest shown)`} ·{' '}
             {pluralize(sourceTotal, 'matched source')}
             {result.duration_s !== undefined && ` · ${formatDuration(result.duration_s)}`}
           </span>
         </div>
 
         <div className="results-actions">
+          {settingsChanged && (
+            <button type="button" className="btn btn-secondary btn-sm" onClick={onRerun}>
+              <RefreshIcon size={14} />
+              Re-run
+            </button>
+          )}
           <ExportMenu
-            onExport={exportPdf}
+            onExport={onExport}
             busy={documentBusy ? 'pdf' : exportBusy}
             kinds={['pdf']}
+            customItems={customPdfItems}
           />
           <button type="button" className="btn btn-ghost btn-sm" onClick={onNewScan}>
             Clear scan
@@ -207,14 +241,24 @@ function WebDocumentResult({ doc, minMatchWords }: { doc: WebDocument; minMatchW
     return () => window.removeEventListener('keydown', onKey)
   }, [])
 
-  const handleSelectSource = (sourceNumber: number, toggle = true) => {
-    if (toggle && activeSource === sourceNumber) {
-      clearSelection()
+  const handleSelectSource = (sourceNumber: number) => {
+    const matching = passages.filter((p) => p.source_numbers.includes(sourceNumber))
+    if (activeSource === sourceNumber) {
+      if (matching.length <= 1) {
+        clearSelection()
+        return
+      }
+      const currentIdx = matching.findIndex((p) => p.id === activePassageId)
+      if (currentIdx === -1 || currentIdx === matching.length - 1) {
+        clearSelection()
+        return
+      }
+      setActivePassageId(matching[currentIdx + 1].id)
+      setSyncNonce((n) => n + 1)
       return
     }
     setActiveSource(sourceNumber)
-    const first = passages.find((p) => p.source_numbers.includes(sourceNumber))
-    setActivePassageId(first ? first.id : null)
+    setActivePassageId(matching[0] ? matching[0].id : null)
     setSyncNonce((n) => n + 1)
   }
 
@@ -310,10 +354,7 @@ function WebDocumentResult({ doc, minMatchWords }: { doc: WebDocument; minMatchW
                   <button
                     type="button"
                     className="web-source-btn"
-                    onClick={() => {
-                      handleSelectSource(src.number, false)
-                      if (safeHref) window.open(safeHref, '_blank', 'noopener,noreferrer')
-                    }}
+                    onClick={() => handleSelectSource(src.number)}
                     aria-pressed={isSelected}
                   >
                     <span className="web-source-num num" aria-label={`Source ${src.number}`}>

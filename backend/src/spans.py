@@ -17,9 +17,14 @@ from tokenize import TokenError
 from .language import CODE_LANGUAGES, blank_comments_and_strings
 from .models.ast_model import _NormalizerNodeVisitor, extract_c_family_functions
 from .models.winnowing import WinnowingModel
+from .preprocessor import fold_text
 
 _C_STRUCT_LANGUAGES = frozenset({"java", "c", "cpp"})
 _PAIR_WORD_RE = re.compile(r"\w+")
+_PROSE_WORD_SPAN_RE = re.compile(
+    r"[^\W\d_]+(?:-\r?\n[ \t]*[^\W\d_]+)+|\w+(?:\u00ad\w+)*"
+)
+_LINEBREAK_JOIN_RE = re.compile(r"-\r?\n[ \t]*")
 _PY_KEEP_TYPES = {py_tokenize.NAME, py_tokenize.NUMBER, py_tokenize.STRING}
 #: Identifiers/keywords and numeric literals for the non-Python code
 #: languages, matched directly against comment/string-blanked source so
@@ -87,11 +92,15 @@ def _spanned_tokens(text: str, language: str, preprocessor) -> list[tuple[str, i
         word_spans = None
 
     if word_spans is None:
-        word_spans = [(m.group(), m.start(), m.end()) for m in re.finditer(r"\w+", text)]
+        word_spans = [(m.group(), m.start(), m.end()) for m in _PROSE_WORD_SPAN_RE.finditer(text)]
 
     out = []
     for word, start, end in word_spans:
-        stemmed = preprocessor.stemmer.stem(word.lower())
+        cleaned = _LINEBREAK_JOIN_RE.sub("", word) if language == "text" else word
+        normalized = fold_text(cleaned)
+        if not normalized:
+            continue
+        stemmed = preprocessor.stemmer.stem(normalized)
         if preprocessor.is_filtered(stemmed, language):
             continue
         out.append((stemmed, start, end))

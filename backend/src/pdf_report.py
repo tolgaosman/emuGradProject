@@ -112,6 +112,10 @@ td {
 mark {
   background-color: #fef3c7;
 }
+.model-tag {
+  font-weight: bold;
+  color: #78350f;
+}
 .heatmap-wrap {
   text-align: center;
   margin: 6pt 0 10pt 0;
@@ -644,15 +648,21 @@ def build_web_pdf_bytes(
     passages = web_search.get("passages") or []
     queries_used = int(web_search.get("queries_used", 0))
     queries_completed = int(web_search.get("queries_completed", queries_used))
+    followup_completed = int(web_search.get("followup_queries_completed") or 0)
     candidates = int(web_search.get("candidate_sentences_total", 0))
     is_partial = bool(web_search.get("partial", False))
     partial_message = str(web_search.get("partial_message") or "")
+
+    query_summary = f"{queries_completed}/{queries_used} queries completed"
+    if followup_completed > 0:
+        query_summary += f" (+{followup_completed} follow-up)"
+    query_summary += f" ({candidates} candidate sentences)"
 
     sub_parts = [
         file_name,
         f"Web similarity {overall * 100:.1f}%",
         f"{len(sources)} matched {'source' if len(sources) == 1 else 'sources'}",
-        f"{queries_completed}/{queries_used} queries completed ({candidates} candidate sentences)",
+        query_summary,
         f"threshold {threshold * 100:.0f}%",
     ]
     if is_partial:
@@ -660,10 +670,17 @@ def build_web_pdf_bytes(
     if created_at:
         sub_parts.append(str(created_at)[:16].replace("T", " "))
 
+    followup_word = "search" if followup_completed == 1 else "searches"
+    followup_note = (
+        f" plus {followup_completed} follow-up {followup_word}"
+        if followup_completed > 0
+        else ""
+    )
     caveat_html = (
         '<p class="muted">'
         f"Note: This percentage reflects only sources found via the {queries_completed} sampled "
-        f"queries out of {candidates} candidate sentences; actual web similarity may be higher."
+        f"queries{followup_note} out of {candidates} candidate sentences; "
+        "actual web similarity may be higher."
         "</p>"
     )
     if is_partial:
@@ -712,7 +729,7 @@ def build_web_pdf_bytes(
     doc_html = (
         "<h2>Document Highlights</h2>"
         '<p class="muted">Numbers in brackets [1], [1, 2] identify matching sources above.</p>'
-        f'<pre class="doc">{_render_web_passages_html(doc_text, passages)}</pre>'
+        f'<div class="prose-body">{_render_web_passages_html(doc_text, passages)}</div>'
     )
 
     page_html = (

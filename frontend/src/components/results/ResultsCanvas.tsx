@@ -70,8 +70,10 @@ export function ResultsCanvas({
           <WebSearchResults
             result={state.result}
             threshold={threshold}
+            settingsChanged={settingsChanged}
             exportBusy={exportBusy}
             onExport={onExport}
+            onRerun={onRerun}
             onNewScan={onReset}
           />
         )}

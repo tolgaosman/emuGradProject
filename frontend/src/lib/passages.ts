@@ -19,13 +19,16 @@ export function codePointToUtf16(text: string): (offset: number) => number {
   return (offset) => starts[Math.min(Math.max(offset, 0), starts.length - 1)]
 }
 
-/** Fuse passages separated only by punctuation or whitespace into one block.
+function sameSources(a: readonly number[], b: readonly number[]): boolean {
+  return a.length === b.length && a.every((val, i) => val === b[i])
+}
+
+/** Fuse passages that share the same source attribution and have no words between them.
  *
- * Sources rarely cover exactly the same range, so a single paragraph splits
- * into dozens of passages that each carry their own `[1, 2, 5]` tag. Joining
- * neighbours with no word between them keeps the document readable; the
- * merged block lists every source of the pieces it absorbed. Mirrors
- * `merge_adjacent_passages` in `backend/src/web_search.py`. */
+ * Passages with different `source_numbers` (e.g. `[1]` vs `[1, 2]`) stay separate
+ * so per-sentence source attribution is preserved instead of smearing every minor
+ * source across an entire paragraph. Mirrors `merge_adjacent_passages` in
+ * `backend/src/web_search.py`. */
 export function mergeAdjacentPassages(text: string, passages: readonly WebPassage[]): WebPassage[] {
   const codePoints = ASTRAL.test(text) ? Array.from(text) : null
   const between = (from: number, to: number) =>
@@ -34,14 +37,12 @@ export function mergeAdjacentPassages(text: string, passages: readonly WebPassag
   const merged: WebPassage[] = []
   const ordered = [...passages].sort((a, b) => a.start - b.start || a.end - b.end)
   for (const passage of ordered) {
+    const numbers = [...new Set(passage.source_numbers)].sort((a, b) => a - b)
     const last = merged[merged.length - 1]
-    if (last && !WORD_CHAR.test(between(last.end, passage.start))) {
+    if (last && sameSources(last.source_numbers, numbers) && !WORD_CHAR.test(between(last.end, passage.start))) {
       last.end = Math.max(last.end, passage.end)
-      last.source_numbers = [...new Set([...last.source_numbers, ...passage.source_numbers])].sort(
-        (a, b) => a - b,
-      )
     } else {
-      merged.push({ ...passage, source_numbers: [...passage.source_numbers].sort((a, b) => a - b) })
+      merged.push({ ...passage, source_numbers: numbers })
     }
   }
   return merged

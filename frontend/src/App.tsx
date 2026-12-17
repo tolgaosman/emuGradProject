@@ -35,7 +35,7 @@ const EXPORT_NAMES: Record<ExportKind, string> = {
 
 function App() {
   const [mode, setMode] = useState<Mode>('text_similarity')
-  const [workspace, setWorkspace] = useState<Workspace>('one-to-many')
+  const [workspaceChoice, setWorkspace] = useState<Workspace>('web')
   const [reference, setReference] = useState<File[]>([])
   const [candidates, setCandidates] = useState<File[]>([])
   const [batch, setBatch] = useState<File[]>([])
@@ -58,6 +58,10 @@ function App() {
   const { status: apiStatus, retry: retryStatus } = useApiStatus()
   const toast = useToast()
 
+  // Web Search is the default tab; fall back to the offline workspace when the server can't run it.
+  const webUnavailable = apiStatus.state === 'online' && apiStatus.webSearchAvailable === false
+  const workspace: Workspace = webUnavailable && workspaceChoice === 'web' ? 'one-to-many' : workspaceChoice
+
   const webMaxFiles = (apiStatus.state === 'online' && apiStatus.webMaxFiles) || DEFAULT_WEB_MAX_FILES
 
   const webDisabledReason =
@@ -70,14 +74,14 @@ function App() {
         : undefined
 
   const workspaceOptions: readonly SegmentedOption<Workspace>[] = [
-    { value: 'one-to-many', label: 'One vs many' },
-    { value: 'batch', label: 'Batch' },
     {
       value: 'web',
       label: 'Web Search',
       disabled: Boolean(webDisabledReason),
       disabledReason: webDisabledReason,
     },
+    { value: 'one-to-many', label: 'One vs many' },
+    { value: 'batch', label: 'Batch' },
   ]
 
   const busy = state.status === 'uploading' || state.status === 'processing' || state.status === 'loading'
@@ -108,24 +112,35 @@ function App() {
   )
 
   const currentExclSig = `${useDefaultExclusions ? '1' : '0'}:${excludedTerms.join(',')}`
+  const isWebResult = state.status === 'ready' && state.result.mode === 'web_search'
   const settingsChanged =
     state.status === 'ready' &&
     (state.meta.source === 'scan' || state.meta.source === 'sample') &&
-    (state.result.mode !== mode ||
-      state.result.algorithm !== algorithm ||
-      state.result.min_match_words !== minMatchWords ||
-      (runSignature !== '' && runSignature !== currentExclSig))
+    (isWebResult
+      ? workspace !== 'web' ||
+        state.result.min_match_words !== minMatchWords ||
+        (state.result.web_search?.max_queries !== undefined &&
+          state.result.web_search.max_queries !== maxQueries) ||
+        (runSignature !== '' && runSignature !== currentExclSig)
+      : workspace === 'web' ||
+        state.result.mode !== mode ||
+        state.result.algorithm !== algorithm ||
+        state.result.min_match_words !== minMatchWords ||
+        (runSignature !== '' && runSignature !== currentExclSig))
 
   const syncLoadedScan = (scan: CheckResponse) => {
     if (scan.mode === 'web_search') {
       setMode('text_similarity')
       setWorkspace('web')
-    } else if (scan.mode !== mode) {
-      setMode(scan.mode)
+      if (scan.web_search?.max_queries) setMaxQueries(scan.web_search.max_queries)
+    } else {
+      if (scan.mode !== mode) setMode(scan.mode)
+      if (workspace === 'web') setWorkspace('batch')
     }
     setAlgorithm(scan.algorithm)
     setThreshold(scan.threshold)
     setMinMatchWords(scan.min_match_words)
+    setRunSignature('')
   }
 
   const handleModeChange = (next: Mode) => {

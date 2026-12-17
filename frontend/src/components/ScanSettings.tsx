@@ -13,6 +13,9 @@ const FALLBACK_CHOICES: Record<Mode, Algorithm[]> = {
   code_similarity: ['auto', 'ast', 'winnowing', 'jaccard'],
 }
 
+const rangeFill = (value: number, min: number, max: number): CSSProperties =>
+  ({ '--fill': `${Math.min(100, Math.max(0, ((value - min) / (max - min)) * 100))}%` }) as CSSProperties
+
 interface ScanSettingsProps {
   mode: Mode
   isWeb?: boolean
@@ -130,7 +133,7 @@ export function ScanSettings({
           value={threshold}
           disabled={disabled}
           aria-valuetext={`${formatPercent(threshold)} similarity`}
-          style={{ '--fill': `${((threshold - 0.05) / 0.94) * 100}%` } as CSSProperties}
+          style={rangeFill(threshold, 0.05, 0.99)}
           onChange={(e) => onThresholdChange(Number(e.target.value))}
         />
       </div>
@@ -182,7 +185,7 @@ export function ScanSettings({
                     step={1}
                     value={maxQueries}
                     disabled={disabled}
-                    style={{ '--fill': `${((maxQueries - 1) / 29) * 100}%` } as CSSProperties}
+                    style={rangeFill(maxQueries, 1, 30)}
                     onChange={(e) => onMaxQueriesChange(Number(e.target.value))}
                   />
                 </div>
@@ -233,7 +236,7 @@ export function ScanSettings({
                   value={minMatchWords}
                   disabled={disabled}
                   aria-valuetext={`${minMatchWords} words`}
-                  style={{ '--fill': `${((minMatchWords - 1) / 24) * 100}%` } as CSSProperties}
+                  style={rangeFill(minMatchWords, 1, 25)}
                   onChange={(e) => onMinMatchWordsChange(Number(e.target.value))}
                 />
               </div>

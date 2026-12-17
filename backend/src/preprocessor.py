@@ -4,6 +4,7 @@ import logging
 import os
 import re
 import tokenize as py_tokenize
+import unicodedata
 from collections.abc import Iterable
 from functools import lru_cache
 from tokenize import TokenError
@@ -43,6 +44,24 @@ _CODE_TOKEN_RE = re.compile(r"[A-Za-z_]\w*|\d+\.\d+|\d+")
 #: Academic / template term exclusion list (FR-15), `backend/config/`.
 _DEFAULT_EXCLUSIONS = os.path.join(_BACKEND_DIR, "config", "exclusions.txt")
 
+#: PDF line-wrap hyphenation between two letters (e.g. `muhasebe-\nleştirilen`).
+_LINEBREAK_HYPHEN_RE = re.compile(r"([^\W\d_])-\r?\n[ \t]*([^\W\d_])")
+
+
+def fold_text(text: str) -> str:
+    r"""Case-fold Unicode text consistently across tokenization and span matching.
+
+    Python's `str.lower()` turns Turkish `İ` (`U+0130`) into `'i\u0307'` (`i` +
+    combining dot above), which `\w+` splits into two tokens and which fails to
+    match plain lowercase `'istanbul'`. Normalizing to NFC, mapping `İ` -> `i`,
+    and stripping combining dots (`U+0307`) and soft hyphens (`U+00AD`) keeps
+    every pipeline stage aligned.
+    """
+    if not text:
+        return ""
+    folded = unicodedata.normalize("NFC", text).replace("\u0130", "i").lower()
+    return folded.replace("\u0307", "").replace("\u00ad", "")
+
 
 def _english_stopwords() -> set[str]:
     """Return NLTK's English stopword list, or an empty set if it is missing.
@@ -70,7 +89,7 @@ def load_raw_exclusion_terms(exclusions_path: str | None = None) -> list[str]:
     out: list[str] = []
     with open(path, encoding="utf-8") as f:
         for line in f:
-            term = line.strip().lower()
+            term = fold_text(line.strip())
             if term and not term.startswith("#"):
                 out.append(term)
     return out
@@ -109,7 +128,7 @@ class Preprocessor:
         )
         if extra_exclusions:
             for raw_term in extra_exclusions:
-                for token in re.findall(r"\w+", raw_term.lower()):
+                for token in re.findall(r"\w+", fold_text(raw_term)):
                     self.exclusions.add(self.stemmer.stem(token))
 
     def is_filtered(self, stemmed: str, language: str = "text") -> bool:
@@ -139,7 +158,7 @@ class Preprocessor:
         terms: set[str] = set()
         with open(path, encoding="utf-8") as f:
             for line in f:
-                term = line.strip().lower()
+                term = fold_text(line.strip())
                 if not term or term.startswith("#"):
                     continue
                 # Stem each whitespace-separated token so multi-word entries
@@ -184,8 +203,9 @@ class Preprocessor:
         return tokens, kgrams
 
     def _tokenize_prose(self, text: str) -> list[str]:
-        """Lowercase, strip punctuation, and word-tokenize prose text."""
-        text = text.lower()
+        """Lowercase, rejoin line-wrap hyphens, strip punctuation, and word-tokenize."""
+        text = _LINEBREAK_HYPHEN_RE.sub(r"\1\2", text)
+        text = fold_text(text)
         text = re.sub(r"[^\w\s]", "", text)
         text = re.sub(r"\s+", " ", text).strip()
 
