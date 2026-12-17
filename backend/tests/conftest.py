@@ -15,6 +15,14 @@ if BACKEND_DIR not in sys.path:
     sys.path.insert(0, BACKEND_DIR)
 
 
+@pytest.fixture(autouse=True)
+def _isolated_web_cache(tmp_path, monkeypatch):
+    """Keep the Tavily response cache out of the repo's output/ directory."""
+    from src import web_search
+
+    monkeypatch.setattr(web_search, "_CACHE_DIR", str(tmp_path / "web_cache"))
+
+
 @pytest.fixture
 def write_file(tmp_path):
     """Return a helper that writes `content` to `name` under tmp_path and

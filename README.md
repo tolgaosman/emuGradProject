@@ -88,6 +88,7 @@ Configuration lives in `backend/.env`:
 | `RETENTION_DAYS`     | `90`                | How long scans/text sidecars are kept   |
 | `TAVILY_API_KEY`     | — (optional)        | Enables Web Search workspace when set   |
 | `WEB_SEARCH_MAX_QUERIES` | `20`            | Max distinctive sentences per web scan  |
+| `WEB_SEARCH_CACHE_TTL_S` | `86400`        | Tavily response cache lifetime (s); `0` disables it |
 | `APP_USERNAME` / `APP_PASSWORD` | — (optional) | Enables HTTP Basic Auth on public hosts |
 
 **Exclusion list:** `backend/config/exclusions.txt` holds the academic/

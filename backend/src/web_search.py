@@ -7,10 +7,13 @@ returned by Tavily are never fetched from this server.
 """
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import http.client
 import json
 import os
 import re
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -39,6 +42,16 @@ MAX_CONCURRENCY = 4
 #: Hard caps against huge scraped pages or excessive distinct sources.
 MAX_WEB_SOURCES = 40
 MAX_SOURCE_TEXT_CHARS = 50_000
+
+DEFAULT_CACHE_TTL_S = 86_400.0
+#: Tavily responses are cached on disk so repeating a scan yields identical results
+#: (live search is non-deterministic) and does not spend API quota. Shared across
+#: gunicorn workers because it lives on the filesystem.
+_CACHE_DIR = os.path.abspath(
+    os.path.join(os.path.dirname(__file__), "..", "..", "output", "web_cache")
+)
+_SEARCH_DEPTH = "basic"
+_RESULTS_PER_QUERY = 5
 
 _MAX_QUERY_WORDS = 28
 _MAX_QUERY_CHARS = 260
@@ -106,6 +119,57 @@ def default_total_budget_s() -> float:
     except ValueError:
         return DEFAULT_TOTAL_BUDGET_S
     return max(5.0, min(105.0, val))
+
+
+def default_cache_ttl_s() -> float:
+    """Read `WEB_SEARCH_CACHE_TTL_S` (seconds, default 24 h); `0` disables the cache."""
+    raw = os.environ.get("WEB_SEARCH_CACHE_TTL_S", str(DEFAULT_CACHE_TTL_S))
+    try:
+        val = float(raw)
+    except ValueError:
+        return DEFAULT_CACHE_TTL_S
+    return max(0.0, val)
+
+
+def _cache_path(query: str) -> str:
+    key = f"{query}|{_RESULTS_PER_QUERY}|{_SEARCH_DEPTH}"
+    return os.path.join(_CACHE_DIR, hashlib.sha256(key.encode("utf-8")).hexdigest() + ".json")
+
+
+def _cache_get(query: str) -> list[dict] | None:
+    """Return fresh cached Tavily hits for `query`, or None on miss/expiry/corruption."""
+    ttl = default_cache_ttl_s()
+    if ttl <= 0:
+        return None
+    try:
+        with open(_cache_path(query), encoding="utf-8") as fh:
+            entry = json.load(fh)
+        if time.time() - float(entry["saved_at"]) > ttl:
+            return None
+        results = entry["results"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return results if isinstance(results, list) else None
+
+
+def _cache_put(query: str, results: list[dict]) -> None:
+    """Atomically store `results`; cache failures never break a scan."""
+    if default_cache_ttl_s() <= 0:
+        return
+    tmp_path = None
+    try:
+        os.makedirs(_CACHE_DIR, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(dir=_CACHE_DIR, suffix=".tmp")
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump({"saved_at": time.time(), "results": results}, fh)
+        os.replace(tmp_path, _cache_path(query))
+        tmp_path = None
+    except OSError:
+        pass
+    finally:
+        if tmp_path:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_path)
 
 
 def sanitize_http_url(url: str | None) -> str | None:
@@ -219,7 +283,7 @@ def query_tavily(
     query: str,
     api_key: str,
     *,
-    max_results: int = 5,
+    max_results: int = _RESULTS_PER_QUERY,
     timeout_s: float = DEFAULT_TIMEOUT_S,
 ) -> list[dict]:
     """Call `POST https://api.tavily.com/search` with `include_raw_content: true`.
@@ -229,7 +293,7 @@ def query_tavily(
     payload = json.dumps(
         {
             "query": query,
-            "search_depth": "basic",
+            "search_depth": _SEARCH_DEPTH,
             "include_raw_content": True,
             "max_results": max_results,
         }
@@ -462,13 +526,19 @@ def run_web_search(
 
     def _invoke(q: str) -> list[dict]:
         if caller is _REAL_QUERY_TAVILY:
+            cached = _cache_get(q)
+            if cached is not None:
+                return cached
             req_timeout = max(0.2, min(DEFAULT_TIMEOUT_S, query_deadline - time.monotonic()))
-            return query_tavily(q, api_key, timeout_s=req_timeout)
+            fresh = query_tavily(q, api_key, timeout_s=req_timeout)
+            _cache_put(q, fresh)
+            return fresh
         return caller(q, api_key)
 
     if queries:
         pool = ThreadPoolExecutor(max_workers=workers)
-        futures = [pool.submit(_invoke, q) for q in queries]
+        futures = {pool.submit(_invoke, q): i for i, q in enumerate(queries)}
+        hits_by_query: dict[int, list[dict]] = {}
         try:
             remaining = max(0.01, query_deadline - time.monotonic())
             for fut in as_completed(futures, timeout=remaining):
@@ -490,8 +560,7 @@ def run_web_search(
                     )
                 else:
                     queries_completed += 1
-                    for hit in hits:
-                        _append_source_hit(by_url, hit)
+                    hits_by_query[futures[fut]] = hits
                     if time.monotonic() >= query_deadline:
                         if queries_completed < len(queries):
                             partial = True
@@ -519,6 +588,12 @@ def run_web_search(
             )
         finally:
             pool.shutdown(wait=False, cancel_futures=True)
+
+        # Merge in query order, not completion order, so repeated scans of the same
+        # document combine source text identically (the 50k char cap is order-sensitive).
+        for idx in sorted(hits_by_query):
+            for hit in hits_by_query[idx]:
+                _append_source_hit(by_url, hit)
 
     if queries and queries_completed == 0:
         if first_error is not None:

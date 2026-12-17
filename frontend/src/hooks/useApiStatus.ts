@@ -9,6 +9,7 @@ export type ApiStatus =
   | {
       state: 'online'
       storage?: StorageBackend
+      publicDeploy?: boolean
       version: string
       webSearchAvailable?: boolean
       webSearchDisabledReason?: 'auth_required' | 'missing_api_key' | null
@@ -31,6 +32,7 @@ export function useApiStatus(): { status: ApiStatus; retry: () => void } {
           setStatus({
             state: 'online',
             storage: res.storage,
+            publicDeploy: res.public_deploy,
             version: res.version,
             webSearchAvailable: res.web_search_available,
             webSearchDisabledReason: res.web_search_disabled_reason,

@@ -17,6 +17,7 @@ export interface StatusResponse {
   uptime_s?: number
   offline?: boolean
   storage?: StorageBackend
+  public_deploy?: boolean
   web_search_available?: boolean
   web_search_disabled_reason?: 'auth_required' | 'missing_api_key' | null
   web_max_queries?: number

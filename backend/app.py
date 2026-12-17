@@ -747,6 +747,7 @@ def api_status():
         "uptime_s": round(time.monotonic() - _STARTED_AT),
         "offline": True,
         "storage": repository.storage_backend(),
+        "public_deploy": is_public_deploy(),
         "web_search_available": is_web_search_configured(),
         "web_search_disabled_reason": web_search_unavailable_reason(),
         "web_max_queries": default_max_queries(),

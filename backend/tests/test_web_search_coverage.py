@@ -276,3 +276,102 @@ def test_run_web_search_ignores_sources_that_share_no_text(pre):
     result = web_search.run_web_search(_DOC, pre, query_fn=lambda *_: unrelated, max_queries=2)
     assert result["sources"] == []
     assert result["overall_similarity"] == 0.0
+
+
+# -- determinism & response cache --------------------------------------------
+
+
+def test_sources_merge_in_query_order_not_completion_order(pre):
+    """Slow early queries must not change how a URL's page text is combined."""
+    import time
+
+    doc = _sentences(4)
+    queries, _, _ = web_search.select_distinctive_queries(doc, pre, max_queries=4)
+    assert len(queries) == 4
+    order = {q: i for i, q in enumerate(queries)}
+    merged_texts: list[list[str]] = []
+
+    def run(delay_for):
+        def fake(q, _key):
+            time.sleep(delay_for(order[q]))
+            return [{"title": f"t{order[q]}", "url": "https://x.test/page",
+                     "snippet": f"s{order[q]}", "text": f"{q} chunk{order[q]}"}]
+
+        captured: dict = {}
+        real = web_search._append_source_hit
+
+        def spy(by_url, hit):
+            real(by_url, hit)
+            captured["by_url"] = by_url
+
+        web_search._append_source_hit = spy
+        try:
+            web_search.run_web_search(doc, pre, query_fn=fake, max_queries=4)
+        finally:
+            web_search._append_source_hit = real
+        merged_texts.append(next(iter(captured["by_url"].values()))["texts"])
+
+    run(lambda i: 0.0)
+    run(lambda i: (3 - i) * 0.05)  # first query finishes last
+    assert merged_texts[0] == merged_texts[1]
+    assert [t.rsplit("chunk", 1)[1] for t in merged_texts[0]] == ["0", "1", "2", "3"]
+
+
+def _fake_urlopen_counter(calls):
+    import io
+    import json
+
+    class _Resp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def fake(req, timeout=None):
+        calls.append(1)
+        body = {"results": [{"url": "https://x.test/a", "title": "A",
+                             "content": "snippet", "raw_content": "page body text"}]}
+        return _Resp(json.dumps(body).encode())
+
+    return fake
+
+
+def test_real_tavily_path_uses_disk_cache(pre, monkeypatch):
+    calls: list[int] = []
+    monkeypatch.setattr(web_search.urllib.request, "urlopen", _fake_urlopen_counter(calls))
+    monkeypatch.setenv("TAVILY_API_KEY", "tvly-key")
+    monkeypatch.delenv("PLAGCHECK_PUBLIC_DEPLOY", raising=False)
+    monkeypatch.setenv("WEB_SEARCH_CACHE_TTL_S", "3600")
+
+    web_search.run_web_search(_DOC, pre, max_queries=2)
+    first = len(calls)
+    assert first >= 1
+    web_search.run_web_search(_DOC, pre, max_queries=2)
+    assert len(calls) == first  # second scan served entirely from cache
+
+
+def test_cache_ttl_zero_disables_cache(pre, monkeypatch):
+    calls: list[int] = []
+    monkeypatch.setattr(web_search.urllib.request, "urlopen", _fake_urlopen_counter(calls))
+    monkeypatch.setenv("TAVILY_API_KEY", "tvly-key")
+    monkeypatch.delenv("PLAGCHECK_PUBLIC_DEPLOY", raising=False)
+    monkeypatch.setenv("WEB_SEARCH_CACHE_TTL_S", "0")
+
+    web_search.run_web_search(_DOC, pre, max_queries=2)
+    first = len(calls)
+    web_search.run_web_search(_DOC, pre, max_queries=2)
+    assert len(calls) == first * 2
+
+
+def test_cache_ignores_expired_and_corrupt_entries(monkeypatch):
+    monkeypatch.setenv("WEB_SEARCH_CACHE_TTL_S", "100")
+    web_search._cache_put("q", [{"url": "https://x.test"}])
+    assert web_search._cache_get("q") == [{"url": "https://x.test"}]
+
+    monkeypatch.setattr(web_search.time, "time", lambda: 10**10)
+    assert web_search._cache_get("q") is None  # expired
+
+    with open(web_search._cache_path("bad"), "w", encoding="utf-8") as fh:
+        fh.write("{not json")
+    assert web_search._cache_get("bad") is None

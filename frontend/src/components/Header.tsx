@@ -91,11 +91,12 @@ function ThemeToggle({ theme, onToggle }: { theme: Theme; onToggle: () => void }
 }
 
 function StatusPill({ status, onRetry }: { status: ApiStatus; onRetry: () => void }) {
+  const where = status.state === 'online' && status.publicDeploy ? 'Server' : 'Local'
   const label =
     status.state === 'online'
       ? status.storage === 'postgres'
-        ? 'Local · PostgreSQL'
-        : 'Local · file storage'
+        ? `${where} · PostgreSQL`
+        : `${where} · file storage`
       : status.state === 'offline'
         ? 'Server unreachable'
         : 'Connecting…'
