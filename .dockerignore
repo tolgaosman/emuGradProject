@@ -1,8 +1,6 @@
 .git
 .github
 .vscode
-.agents
-.claude
 .pytest_cache
 backend/venv
 backend/.env

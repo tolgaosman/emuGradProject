@@ -38,11 +38,5 @@ Thumbs.db
 frontend/test-results/
 frontend/playwright-report/
 
-# local tooling
-.agents/
-.claude/
-.cursorrules
-CLAUDE.md
-
 # submission package
 submission/
