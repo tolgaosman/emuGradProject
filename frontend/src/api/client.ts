@@ -233,10 +233,12 @@ function postFormWithProgress(
   form: FormData,
   fallbackError: string,
   onProgress?: (fraction: number) => void,
+  timeoutMs = 180_000,
 ): RunningCheck {
   const xhr = new XMLHttpRequest()
   const promise = new Promise<CheckResponse>((resolve, reject) => {
     xhr.open('POST', `${API_BASE}${path}`)
+    xhr.timeout = timeoutMs
 
     xhr.upload.onprogress = (e) => {
       if (e.lengthComputable && onProgress) onProgress(e.loaded / e.total)
@@ -261,6 +263,8 @@ function postFormWithProgress(
 
     xhr.onabort = () => reject(new AbortedError())
     xhr.onerror = () => reject(new NetworkError())
+    xhr.ontimeout = () =>
+      reject(new Error('The request timed out waiting for the server. Please try again.'))
     xhr.send(form)
   })
 
@@ -294,5 +298,6 @@ export function runWebCheck(opts: WebCheckOptions): RunningCheck {
   form.append('consent', opts.consent ? 'true' : 'false')
   if (opts.maxQueries !== undefined) form.append('max_queries', String(opts.maxQueries))
   appendScanFields(form, opts)
-  return postFormWithProgress('/api/check-web', form, 'Web scan failed', opts.onProgress)
+  const timeoutMs = Math.max(120_000, opts.files.length * 75_000)
+  return postFormWithProgress('/api/check-web', form, 'Web scan failed', opts.onProgress, timeoutMs)
 }

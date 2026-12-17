@@ -839,3 +839,15 @@ def test_check_web_disambiguates_duplicate_names_and_hides_temp_paths(client, mo
     assert "empty_doc.txt" in err_msg
     assert "plagcheck_web_" not in err_msg
     assert "web_0" not in err_msg
+
+
+def test_normalize_web_source_text_is_linear_on_unclosed_markdown_links():
+    import time
+
+    # Pathological unclosed links that trigger exponential ReDoS in naive regexes.
+    malformed = ("[read more](https://example.com/2026/12/very/long/unclosed/url/path " * 2500)
+    t0 = time.perf_counter()
+    cleaned = web_search.normalize_web_source_text(malformed, strip_citations=True)
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 0.25, f"Markdown normalizer took {elapsed:.2f}s (expected < 0.25s)"
+    assert "read more" in cleaned

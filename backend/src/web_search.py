@@ -26,26 +26,26 @@ from dataclasses import dataclass, field
 
 from . import paths
 from .preprocessor import fold_text
-from .reporter import _merge_spans, is_identical_text, matched_spans
+from .reporter import _merge_spans, is_identical_text
 from .similarity_index import (
     DEFAULT_MIN_MATCH_WORDS,
     _coverage_ratio,
     filter_by_word_count,
 )
+from .spans import _KGRAM_K, _spanned_tokens
 
 TAVILY_SEARCH_URL = "https://api.tavily.com/search"
 TAVILY_EXTRACT_URL = "https://api.tavily.com/extract"
 DEFAULT_MAX_QUERIES = 20
 MIN_MAX_QUERIES = 1
 MAX_MAX_QUERIES = 30
-DEFAULT_TIMEOUT_S = 15.0
+DEFAULT_TIMEOUT_S = 10.0
 #: Documents per web scan; each is searched sequentially with its own time budget.
 WEB_MAX_FILES = 5
-#: Wall-clock budget per document; a scan runs up to `WEB_MAX_FILES` of them sequentially,
-#: so gunicorn's worker timeout (Dockerfile) must stay above `WEB_MAX_FILES * budget`.
-DEFAULT_TOTAL_BUDGET_S = 90.0
+#: Wall-clock budget per document (kept well under common 60 s VPN/reverse-proxy idle timeouts).
+DEFAULT_TOTAL_BUDGET_S = 45.0
 #: Bounded concurrency for Tavily queries to stay well within rate limits.
-MAX_CONCURRENCY = 4
+MAX_CONCURRENCY = 5
 #: Hard caps against huge scraped pages or excessive distinct sources.
 MAX_WEB_SOURCES = 40
 MAX_SOURCE_TEXT_CHARS = 200_000
@@ -75,14 +75,10 @@ _WORD_RE = re.compile(r"\w+")
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
 _ZERO_WIDTH_RE = re.compile(r"[\u00ad\u200b\u200c\u200d\ufeff]")
 _HTML_BLOCK_DROP_RE = re.compile(r"<(script|style)\b[^>]*>.*?</\1>", re.I | re.S)
-_HTML_TAG_RE = re.compile(r"<[^>]+>")
-_MD_IMAGE_RE = re.compile(r"!\[[^\]]*\]\((?:[^()]+|\([^()]*\))*\)")
-_MD_LINK_RE = re.compile(
-    r"\[((?:[^\[\]]|\[[^\[\]]*\])+)\]\((?:[^()\s]+|\([^()\s]*\))+(?:\s+[\"'][^\"']*[\"'])?\)"
-)
+_HTML_TAG_RE = re.compile(r"<[^>]{1,1000}>")
 _CITATION_BRACKET_RE = re.compile(
-    r"\[\s*(?:\d+(?:\s*[,–\-]\s*\d+)*|edit|citation needed"
-    r"|kaynak belirtilmeli|değiştir[^\]]*)\s*\]",
+    r"\[\s*(?:\d{1,4}(?:\s*[,–\-]\s*\d{1,4}){0,10}|edit|citation needed"
+    r"|kaynak belirtilmeli|değiştir[^\]\n]{0,60})\s*\]",
     re.I,
 )
 _BULLET_LINE_RE = re.compile(r"^(?:[-•*]|\d{1,3}[.)])\s+")
@@ -269,6 +265,83 @@ def _clean_text(value: str | None, limit: int = 0) -> str:
     return cleaned
 
 
+def _scan_balanced(
+    text: str, start: int, open_ch: str, close_ch: str, max_len: int, *, no_space: bool = False
+) -> int:
+    """Return index of matching `close_ch` for `text[start] == open_ch`, or -1.
+
+    Aborts on newlines (and unquoted spaces when `no_space=True`) or after
+    `max_len` characters so malformed brackets on huge scraped pages stay `O(1)`.
+    """
+    limit = min(len(text), start + max_len)
+    depth = 1
+    in_quote: str | None = None
+    pos = start + 1
+    while pos < limit:
+        ch = text[pos]
+        if ch == "\n":
+            return -1
+        if in_quote is not None:
+            if ch == in_quote:
+                in_quote = None
+            pos += 1
+            continue
+        if no_space and ch in (" ", "\t"):
+            # Allow optional ` "title"` before closing `)` in Markdown links.
+            nxt = pos + 1
+            while nxt < limit and text[nxt] in (" ", "\t"):
+                nxt += 1
+            if nxt < limit and text[nxt] in ('"', "'"):
+                in_quote = text[nxt]
+                pos = nxt + 1
+                continue
+            if nxt < limit and text[nxt] == close_ch and depth == 1:
+                return nxt
+            return -1
+        if ch == open_ch:
+            depth += 1
+        elif ch == close_ch:
+            depth -= 1
+            if depth == 0:
+                return pos
+        pos += 1
+    return -1
+
+
+def _unwrap_markdown_links(text: str, _depth: int = 0) -> str:
+    """Linear-time `O(N)` unwrapper for Markdown `![alt](url)` and `[label](url)`.
+
+    Avoids regular-expression backtracking completely so unclosed `[label](url...`
+    fragments in 200 kB scraped pages cannot stall a worker thread.
+    """
+    if "[" not in text or "(" not in text:
+        return text
+    out: list[str] = []
+    n = len(text)
+    i = 0
+    while i < n:
+        ch = text[i]
+        is_img = ch == "!" and i + 1 < n and text[i + 1] == "["
+        if is_img or ch == "[":
+            b_start = i + 1 if is_img else i
+            b_end = _scan_balanced(text, b_start, "[", "]", 400)
+            if b_end != -1 and b_end + 1 < n and text[b_end + 1] == "(":
+                p_end = _scan_balanced(text, b_end + 1, "(", ")", 1500, no_space=True)
+                if p_end != -1:
+                    if is_img:
+                        out.append(" ")
+                    else:
+                        label = text[b_start + 1 : b_end]
+                        if _depth < 2 and "[" in label and "](" in label:
+                            label = _unwrap_markdown_links(label, _depth + 1)
+                        out.append(label)
+                    i = p_end + 1
+                    continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def normalize_web_source_text(raw: str, *, strip_citations: bool = False) -> str:
     """Clean scraped Markdown/HTML from Tavily into prose suitable for k-gram matching.
 
@@ -281,12 +354,7 @@ def normalize_web_source_text(raw: str, *, strip_citations: bool = False) -> str
         return ""
     text = _ZERO_WIDTH_RE.sub("", raw)
     text = _HTML_BLOCK_DROP_RE.sub(" ", text)
-    text = _MD_IMAGE_RE.sub(" ", text)
-    for _ in range(3):
-        unwrapped = _MD_LINK_RE.sub(r"\1", text)
-        if unwrapped == text:
-            break
-        text = unwrapped
+    text = _unwrap_markdown_links(text)
     text = html.unescape(_HTML_TAG_RE.sub(" ", text))
     if strip_citations:
         text = _CITATION_BRACKET_RE.sub(" ", text)
@@ -760,6 +828,17 @@ def _run_queries(
     return out
 
 
+def _doc_kgram_spans(
+    doc_text: str, preprocessor, k: int = _KGRAM_K
+) -> list[tuple[str, int, int]]:
+    """Precompute `(kgram, start, end)` once for `doc_text` across all web sources."""
+    tokens = _spanned_tokens(doc_text, "text", preprocessor)
+    return [
+        (" ".join(t[0] for t in tokens[i : i + k]), tokens[i][1], tokens[i + k - 1][2])
+        for i in range(len(tokens) - k + 1)
+    ]
+
+
 def _match_sources(
     by_url: dict[str, dict],
     doc_text: str,
@@ -767,6 +846,7 @@ def _match_sources(
     min_match_words: int,
     deadline: float,
     memo: dict,
+    doc_kgrams: list[tuple[str, int, int]] | None = None,
 ) -> tuple[list[dict], bool]:
     """Score every collected source against `doc_text`.
 
@@ -774,39 +854,53 @@ def _match_sources(
     after the follow-up round only re-matches sources that gained text.
     Returns `(matched_sources, timed_out)`.
     """
+    if doc_kgrams is None:
+        doc_kgrams = _doc_kgram_spans(doc_text, preprocessor)
     matched: list[dict] = []
     for key, entry in by_url.items():
         if time.monotonic() >= deadline:
             return matched, True
         memo_key = (key, entry["total_chars"])
         if memo_key not in memo:
-            memo[memo_key] = _match_one_source(entry, doc_text, preprocessor, min_match_words)
+            memo[memo_key] = _match_one_source(
+                entry, doc_text, preprocessor, min_match_words, doc_kgrams
+            )
         if memo[memo_key] is not None:
             matched.append(memo[memo_key])
     return matched, False
 
 
 def _match_one_source(
-    entry: dict, doc_text: str, preprocessor, min_match_words: int
+    entry: dict,
+    doc_text: str,
+    preprocessor,
+    min_match_words: int,
+    doc_kgrams: list[tuple[str, int, int]] | None = None,
 ) -> dict | None:
     combined_web_text = "\n\n".join(entry["texts"])[:MAX_SOURCE_TEXT_CHARS]
-    unlinked = normalize_web_source_text(combined_web_text, strip_citations=False)
-    citation_free = normalize_web_source_text(combined_web_text, strip_citations=True)
+    cleaned = normalize_web_source_text(combined_web_text, strip_citations=True)
+    if not cleaned.strip():
+        return None
 
-    candidates = [unlinked]
-    if citation_free != unlinked:
-        candidates.append(citation_free)
+    if is_identical_text(doc_text, cleaned) or is_identical_text(doc_text, combined_web_text):
+        merged = [(0, len(doc_text))]
+    else:
+        if doc_kgrams is None:
+            doc_kgrams = _doc_kgram_spans(doc_text, preprocessor)
+        if not doc_kgrams:
+            return None
+        web_stems = [t[0] for t in _spanned_tokens(cleaned, "text", preprocessor)]
+        if len(web_stems) < _KGRAM_K:
+            return None
+        web_set = {
+            " ".join(web_stems[i : i + _KGRAM_K]) for i in range(len(web_stems) - _KGRAM_K + 1)
+        }
+        raw_spans = [(s, e) for kg, s, e in doc_kgrams if kg in web_set]
+        if not raw_spans:
+            return None
+        filtered = filter_by_word_count(doc_text, _merge_spans(raw_spans), min_match_words)
+        merged = _merge_spans(filtered)
 
-    collected_spans: list[tuple[int, int]] = []
-    for web_variant in candidates:
-        if not web_variant.strip():
-            continue
-        spans_doc, _ = matched_spans(doc_text, web_variant, "text", "text", preprocessor)
-        if not is_identical_text(doc_text, web_variant):
-            spans_doc = filter_by_word_count(doc_text, spans_doc, min_match_words)
-        collected_spans.extend(spans_doc)
-
-    merged = _merge_spans(collected_spans)
     if not merged:
         return None
     coverage = _coverage_ratio(doc_text, merged)
@@ -989,6 +1083,7 @@ def run_web_search(
     caller = query_fn or query_tavily
     by_url: dict[str, dict] = {}
     memo: dict = {}
+    doc_kgrams = _doc_kgram_spans(doc_text, preprocessor)
     started = time.monotonic()
     overall_deadline = started + budget_s
     query_deadline = started + (budget_s * 0.80 if budget_s > 2.0 else budget_s * 0.88)
@@ -1063,7 +1158,7 @@ def run_web_search(
         if not gained:
             return matched, False
         return _match_sources(
-            by_url, doc_text, preprocessor, min_match_words, overall_deadline, memo
+            by_url, doc_text, preprocessor, min_match_words, overall_deadline, memo, doc_kgrams
         )
 
     def _collect(round_result: _RoundResult) -> None:
@@ -1092,7 +1187,7 @@ def run_web_search(
         )
 
     matched_sources, match_timed_out = _match_sources(
-        by_url, doc_text, preprocessor, min_match_words, overall_deadline, memo
+        by_url, doc_text, preprocessor, min_match_words, overall_deadline, memo, doc_kgrams
     )
     if not match_timed_out:
         matched_sources, match_timed_out = _enrich(matched_sources)

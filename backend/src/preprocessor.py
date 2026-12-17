@@ -59,6 +59,8 @@ def fold_text(text: str) -> str:
     """
     if not text:
         return ""
+    if text.isascii():
+        return text.lower()
     folded = unicodedata.normalize("NFC", text).replace("\u0130", "i").lower()
     return folded.replace("\u0307", "").replace("\u00ad", "")
 
