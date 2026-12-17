@@ -426,3 +426,122 @@ def test_prune_cache_clears_everything_when_the_cache_is_disabled(monkeypatch):
 def test_prune_cache_ignores_a_missing_folder(monkeypatch, tmp_path):
     monkeypatch.setattr(web_search, "_CACHE_DIR", str(tmp_path / "never-created"))
     assert web_search.prune_cache() == 0
+
+
+# -- follow-up round for unmatched stretches ----------------------------------
+
+
+def _page(url, text):
+    return [{"url": url, "title": url, "snippet": "", "text": text}]
+
+
+def test_followup_round_searches_the_stretch_the_first_round_missed(pre):
+    doc = _sentences(3)
+    sentences = [s.strip() + "." for s in doc.split(".") if s.strip()]
+    seen: list[str] = []
+
+    def fake(q, _key):
+        seen.append(q)
+        if q.startswith('"'):
+            return _page("https://b.test/", sentences[2])
+        return _page("https://a.test/", " ".join(sentences[:2]))
+
+    # Only the first two sentences are queried up front; the third is left for the follow-up.
+    first_only = web_search.run_web_search(
+        doc, pre, query_fn=lambda q, _k: _page("https://a.test/", " ".join(sentences[:2])),
+        max_queries=1,
+    )
+    result = web_search.run_web_search(doc, pre, query_fn=fake, max_queries=1)
+
+    quoted = [q for q in seen if q.startswith('"')]
+    assert len(quoted) == 1
+    assert "topic2" in quoted[0]
+    assert result["followup_queries_used"] == 1
+    assert result["followup_queries_completed"] == 1
+    assert len(result["sources"]) == 2
+    assert result["overall_similarity"] > first_only["overall_similarity"]
+
+
+def test_followup_round_is_skipped_when_everything_is_covered(pre):
+    doc = _sentences(3)
+    seen: list[str] = []
+
+    def fake(q, _key):
+        seen.append(q)
+        return _page("https://a.test/", doc)
+
+    result = web_search.run_web_search(doc, pre, query_fn=fake, max_queries=3)
+    assert result["overall_similarity"] == 1.0
+    assert result["followup_queries_used"] == 0
+    assert not any(q.startswith('"') for q in seen)
+
+
+def test_followup_failure_keeps_first_round_results(pre):
+    doc = _sentences(3)
+    sentences = [s.strip() + "." for s in doc.split(".") if s.strip()]
+
+    def fake(q, _key):
+        if q.startswith('"'):
+            raise web_search.WebSearchError("down", "web_search_upstream_error", 502)
+        return _page("https://a.test/", " ".join(sentences[:2]))
+
+    result = web_search.run_web_search(doc, pre, query_fn=fake, max_queries=1)
+    assert result["followup_queries_used"] == 1
+    assert result["followup_queries_completed"] == 0
+    assert result["partial"] is False
+    assert len(result["sources"]) == 1
+
+
+def test_followup_quota_error_marks_the_scan_partial(pre):
+    doc = _sentences(3)
+    sentences = [s.strip() + "." for s in doc.split(".") if s.strip()]
+
+    def fake(q, _key):
+        if q.startswith('"'):
+            raise web_search.WebSearchError("quota", "web_search_quota_exceeded", 429)
+        return _page("https://a.test/", " ".join(sentences[:2]))
+
+    result = web_search.run_web_search(doc, pre, query_fn=fake, max_queries=1)
+    assert result["partial"] is True
+    assert result["partial_reason"] == "web_search_quota_exceeded"
+    assert len(result["sources"]) == 1
+
+
+def test_select_followup_queries_picks_largest_gaps_in_document_order():
+    words = lambda tag, n: " ".join(f"{tag}{i}" for i in range(n))  # noqa: E731
+    parts = [words("a", 8), words("b", 20), words("c", 12), words("d", 3), words("e", 15)]
+    text, covered, pos = "", [], 0
+    for i, part in enumerate(parts):
+        if i % 2 == 1:  # b and d are "covered", the rest are gaps
+            covered.append((pos, pos + len(part)))
+        text += part + " "
+        pos = len(text)
+    queries = web_search.select_followup_queries(text, covered, budget=2, min_match_words=6)
+    assert len(queries) == 2
+    # a (8 words) is smaller than c (12) and e (15), so c and e win, in document order.
+    assert "c0" in queries[0] and "e0" in queries[1]
+    assert all(q.startswith('"') and q.endswith('"') for q in queries)
+
+
+def test_select_followup_queries_ignores_short_gaps_and_zero_budget():
+    text = "one two three four. " + "x" * 5
+    assert web_search.select_followup_queries(text, [], budget=3) == []
+    assert web_search.select_followup_queries(_sentences(2), [], budget=0) == []
+
+
+def test_select_followup_queries_strips_quotes_and_leading_punctuation():
+    text = '..., say "hello there my dear friend how are you today" again'
+    (query,) = web_search.select_followup_queries(text, [], budget=1, min_match_words=6)
+    assert query.startswith('"say hello there')
+    assert query.count('"') == 2
+
+
+def test_matches_beyond_the_old_50k_char_cap_are_found(pre):
+    doc = _sentences(2)
+    filler = " ".join(f"filler{i}" for i in range(20_000))  # ~200k chars of unrelated text
+    assert len(filler) > 120_000
+    page = filler[:120_000] + " " + doc
+    result = web_search.run_web_search(
+        doc, pre, query_fn=lambda *_: _page("https://long.test/", page), max_queries=2
+    )
+    assert result["overall_similarity"] > 0.9

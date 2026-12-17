@@ -22,6 +22,28 @@ def test_tc01_unsafe_filename_rejected(loader, tmp_path):
         loader.load(str(bad))
 
 
+@pytest.mark.parametrize("name", ["Ödev 1.txt", "çalışma (2).txt", "İstanbul-ğüşıö.txt"])
+def test_unicode_and_spaced_filenames_accepted(loader, tmp_path, name):
+    f = tmp_path / name
+    f.write_text("hello world", encoding="utf-8")
+    assert loader.load(str(f)) == "hello world"
+
+
+@pytest.mark.parametrize("name", ["a;b.txt", "x\u202etxt.exe.txt", "$(id).txt", "a&b.txt"])
+def test_shell_and_format_characters_rejected(loader, tmp_path, name):
+    f = tmp_path / name
+    f.write_text("data", encoding="utf-8")
+    with pytest.raises(FileLoadError):
+        loader.load(str(f))
+
+
+def test_leading_space_filename_rejected(loader, tmp_path):
+    f = tmp_path / " lead.txt"
+    f.write_text("data", encoding="utf-8")
+    with pytest.raises(FileLoadError):
+        loader.load(str(f))
+
+
 def test_tc02_path_traversal_rejected(loader):
     """TC-02: paths containing '..' are rejected."""
     with pytest.raises(FileLoadError):

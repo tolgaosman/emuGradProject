@@ -214,6 +214,9 @@ function WebDocumentResult({ doc, minMatchWords }: { doc: WebDocument; minMatchW
     }
   }
 
+  const followupUsed = web.followup_queries_used ?? 0
+  const followupCompleted = web.followup_queries_completed ?? 0
+
   const activePassageSources = useMemo(() => {
     if (activePassageId === null) return new Set<number>()
     const p = passages.find((item) => item.id === activePassageId)
@@ -229,8 +232,15 @@ function WebDocumentResult({ doc, minMatchWords }: { doc: WebDocument; minMatchW
           {web.queries_completed ?? web.queries_used}
           {web.partial ? `/${web.queries_used}` : ''}
         </strong>{' '}
-        of <strong className="num">{web.candidate_sentences_total}</strong> distinctive sentences. This percentage
-        reflects only sources found via the sampled queries — actual web similarity may be higher.
+        of <strong className="num">{web.candidate_sentences_total}</strong> distinctive sentences
+        {followupCompleted > 0 && (
+          <>
+            {' '}plus <strong className="num">{followupCompleted}</strong> follow-up{' '}
+            {followupCompleted === 1 ? 'search' : 'searches'} for passages with no match yet
+          </>
+        )}
+        . This percentage reflects only sources found via the sampled queries — actual web similarity may be
+        higher.
       </span>
     </div>
 
@@ -239,7 +249,7 @@ function WebDocumentResult({ doc, minMatchWords }: { doc: WebDocument; minMatchW
         <span>
           <strong>Partial results:</strong> Search stopped early after{' '}
           <span className="num">
-            {web.queries_completed ?? 0}/{web.queries_used}
+            {(web.queries_completed ?? 0) + followupCompleted}/{web.queries_used + followupUsed}
           </span>{' '}
           queries{web.partial_message ? ` (${web.partial_message})` : ''}. Showing matches collected before
           interruption.

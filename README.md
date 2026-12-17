@@ -8,7 +8,9 @@ with the matching passages highlighted. Local modes (**One vs many**, **Batch**,
 and CLI) run 100% offline with zero network calls and no AI-generation
 detection. An optional, bounded **Web Search** workspace (Text mode only) can
 also query up to 20 distinctive passages via the Tavily Search API after
-explicit per-scan user consent when `TAVILY_API_KEY` is configured.
+explicit per-scan user consent when `TAVILY_API_KEY` is configured. Stretches no
+source matched are searched once more with exact-phrase queries (a follow-up round of
+at most half the query budget, skipped when the document is already fully covered).
 
 ## Features
 
@@ -87,7 +89,7 @@ Configuration lives in `backend/.env`:
 | `LOG_LEVEL`          | `INFO`              | Python logging level                    |
 | `RETENTION_DAYS`     | `90`                | How long scans/text sidecars are kept   |
 | `TAVILY_API_KEY`     | — (optional)        | Enables Web Search workspace when set   |
-| `WEB_SEARCH_MAX_QUERIES` | `20`            | Max distinctive sentences per web scan  |
+| `WEB_SEARCH_MAX_QUERIES` | `20`            | Max distinctive sentences per web scan (+ up to half again as follow-ups) |
 | `WEB_SEARCH_CACHE_TTL_S` | `86400`        | Tavily response cache lifetime (s); `0` disables it |
 | `PLAGCHECK_OUTPUT_DIR` | `<repo>/output`  | Where scan records, the web cache and sidecars are written |
 | `AUDIT_LOG_PATH`     | `backend/plagcheck.log` | Fallback audit log used when PostgreSQL is down |

@@ -10,7 +10,10 @@ from docx import Document as DocxDocument
 
 from .language import is_allowed_for_mode
 
-SAFE_RE = re.compile(r"^[A-Za-z0-9._\-]+$")
+#: Letters/digits in any script (Turkish ç ğ ı ö ş ü included), plus space, dot,
+#: parentheses and hyphen. Shell metacharacters and control/format characters
+#: (e.g. the RTL override U+202E) are not word characters and stay rejected.
+SAFE_RE = re.compile(r"^[\w .()\-]+$")
 SUPPORTED = {".txt", ".py", ".pdf", ".docx", ".java", ".c", ".h", ".cpp", ".cc", ".hpp"}
 MAX_BYTES = 10 * 1024 * 1024
 MAX_FILES = 50
@@ -97,7 +100,7 @@ class FileLoader:
 
     def _validate(self, path: str, mode: str | None, label: str) -> None:
         name = os.path.basename(path)
-        if not SAFE_RE.match(name):
+        if not SAFE_RE.match(name) or name != name.strip():
             raise FileLoadError(f"Unsafe filename: {name}")
         # Reject '..' as a literal path component (not merely a substring),
         # so a legitimate name like 'my..dir/a.txt' is not falsely rejected

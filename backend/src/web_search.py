@@ -11,6 +11,7 @@ import contextlib
 import hashlib
 import http.client
 import json
+import math
 import os
 import re
 import tempfile
@@ -19,6 +20,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, field
 
 from . import paths
 from .reporter import _merge_spans, is_identical_text, matched_spans
@@ -42,7 +44,7 @@ DEFAULT_TOTAL_BUDGET_S = 90.0
 MAX_CONCURRENCY = 4
 #: Hard caps against huge scraped pages or excessive distinct sources.
 MAX_WEB_SOURCES = 40
-MAX_SOURCE_TEXT_CHARS = 50_000
+MAX_SOURCE_TEXT_CHARS = 200_000
 
 DEFAULT_CACHE_TTL_S = 86_400.0
 #: Tavily responses are cached on disk so repeating a scan yields identical results
@@ -155,7 +157,7 @@ def prune_cache() -> int:
         if not entry.name.endswith((".json", ".tmp")):
             continue
         try:
-            if entry.stat().st_mtime < cutoff:
+            if entry.stat().st_mtime <= cutoff:
                 os.remove(entry.path)
                 removed += 1
         except OSError:
@@ -518,6 +520,184 @@ def _append_source_hit(by_url: dict[str, dict], hit: dict) -> None:
         existing["snippet"] = _clean_text(hit.get("snippet"), limit=320)
 
 
+@dataclass
+class _RoundResult:
+    """Outcome of one parallel batch of Tavily queries."""
+
+    hits: dict[int, list[dict]] = field(default_factory=dict)
+    completed: int = 0
+    error: WebSearchError | None = None
+    reason: str | None = None
+    message: str | None = None
+
+
+def _run_queries(
+    queries: list[str],
+    invoke,
+    *,
+    max_workers: int,
+    deadline: float,
+    budget_s: float,
+) -> _RoundResult:
+    """Run `queries` with bounded concurrency until `deadline`; never raises.
+
+    Failures and timeouts are reported through `reason`/`message`/`error`; the
+    caller decides whether they are fatal (first round) or best-effort (follow-up).
+    """
+    out = _RoundResult()
+    if not queries:
+        return out
+    pool = ThreadPoolExecutor(max_workers=max(1, min(max_workers, len(queries))))
+    futures = {pool.submit(invoke, q): i for i, q in enumerate(queries)}
+    try:
+        remaining = max(0.01, deadline - time.monotonic())
+        for fut in as_completed(futures, timeout=remaining):
+            try:
+                hits = fut.result()
+            except WebSearchError as exc:
+                err = exc
+            except (http.client.HTTPException, OSError):
+                err = WebSearchError(
+                    "Connection to the web search service was interrupted.",
+                    "web_search_offline",
+                    503,
+                )
+            except Exception:
+                err = WebSearchError(
+                    "A web search query failed unexpectedly.",
+                    "web_search_upstream_error",
+                    502,
+                )
+            else:
+                out.completed += 1
+                out.hits[futures[fut]] = hits
+                if time.monotonic() >= deadline:
+                    if out.completed < len(queries):
+                        out.reason = out.reason or "web_search_timeout"
+                        out.message = (
+                            out.message
+                            or f"Time budget ({budget_s:.1f} s) reached; partial results."
+                        )
+                    break
+                continue
+
+            if out.error is None:
+                out.error = err
+            out.reason = out.reason or err.code
+            out.message = out.message or err.message
+            if err.code in {"web_search_auth_error", "web_search_quota_exceeded"}:
+                break
+    except TimeoutError:
+        out.reason = out.reason or "web_search_timeout"
+        out.message = (
+            out.message
+            or f"Time budget ({budget_s:.1f} s) reached; showing results found so far."
+        )
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+    return out
+
+
+def _match_sources(
+    by_url: dict[str, dict],
+    doc_text: str,
+    preprocessor,
+    min_match_words: int,
+    deadline: float,
+    memo: dict,
+) -> tuple[list[dict], bool]:
+    """Score every collected source against `doc_text`.
+
+    `memo` caches the result per `(url key, collected chars)`, so a second pass
+    after the follow-up round only re-matches sources that gained text.
+    Returns `(matched_sources, timed_out)`.
+    """
+    matched: list[dict] = []
+    for key, entry in by_url.items():
+        if time.monotonic() >= deadline:
+            return matched, True
+        memo_key = (key, entry["total_chars"])
+        if memo_key not in memo:
+            memo[memo_key] = _match_one_source(entry, doc_text, preprocessor, min_match_words)
+        if memo[memo_key] is not None:
+            matched.append(memo[memo_key])
+    return matched, False
+
+
+def _match_one_source(
+    entry: dict, doc_text: str, preprocessor, min_match_words: int
+) -> dict | None:
+    combined_web_text = "\n\n".join(entry["texts"])[:MAX_SOURCE_TEXT_CHARS]
+    spans_doc, _ = matched_spans(
+        doc_text, combined_web_text, "text", "text", preprocessor
+    )
+    if not is_identical_text(doc_text, combined_web_text):
+        spans_doc = filter_by_word_count(doc_text, spans_doc, min_match_words)
+    merged = _merge_spans(spans_doc)
+    if not merged:
+        return None
+    coverage = _coverage_ratio(doc_text, merged)
+    if coverage <= 0.0:
+        return None
+    return {
+        "title": entry["title"],
+        "url": entry["url"],
+        "snippet": entry["snippet"],
+        "coverage": round(coverage, 4),
+        "spans": [[s, e] for s, e in merged],
+        "_chars": sum(e - s for s, e in merged),
+    }
+
+
+def select_followup_queries(
+    text: str,
+    covered: list[tuple[int, int]],
+    budget: int,
+    min_match_words: int = DEFAULT_MIN_MATCH_WORDS,
+) -> list[str]:
+    """Build exact-phrase queries for stretches of `text` no source has matched yet.
+
+    Tavily returns different results (and different amounts of page text) from
+    run to run, so a stretch missed by its first query often turns up on a
+    second, differently worded one. The largest gaps are searched first; the
+    returned queries are in document order. Fully covered text yields none.
+    """
+    if budget <= 0:
+        return []
+    floor = max(6, min_match_words)
+    gaps: list[tuple[int, int]] = []
+    pos = 0
+    for start, end in sorted(covered):
+        if start > pos:
+            gaps.append((pos, start))
+        pos = max(pos, end)
+    if pos < len(text):
+        gaps.append((pos, len(text)))
+
+    candidates: list[tuple[int, int, str]] = []
+    for g_start, g_end in gaps:
+        chunk = text[g_start:g_end]
+        first_word = _WORD_RE.search(chunk)
+        if first_word is None:
+            continue
+        chunk = chunk[first_word.start() :].replace('"', " ")
+        n_words = len(_WORD_RE.findall(chunk))
+        if n_words >= floor:
+            candidates.append((n_words, g_start, chunk))
+
+    candidates.sort(key=lambda c: (-c[0], c[1]))
+    chosen = sorted(candidates[:budget], key=lambda c: c[1])
+    queries: list[str] = []
+    seen: set[str] = set()
+    for _, _, chunk in chosen:
+        query = _trim_query(chunk)
+        norm = " ".join(query.lower().split())
+        if query and norm not in seen:
+            seen.add(norm)
+            queries.append(f'"{query}"')
+    return queries
+
+
 def run_web_search(
     doc_text: str,
     preprocessor,
@@ -564,15 +744,9 @@ def run_web_search(
 
     caller = query_fn or query_tavily
     by_url: dict[str, dict] = {}
-    queries_completed = 0
-    partial = False
-    partial_reason: str | None = None
-    partial_message: str | None = None
-    first_error: WebSearchError | None = None
     started = time.monotonic()
     overall_deadline = started + budget_s
     query_deadline = started + (budget_s * 0.85 if budget_s > 2.0 else budget_s * 0.9)
-    workers = max(1, min(max_workers, len(queries) or 1))
 
     def _invoke(q: str) -> list[dict]:
         if caller is _REAL_QUERY_TAVILY:
@@ -588,106 +762,73 @@ def run_web_search(
     if caller is _REAL_QUERY_TAVILY:
         prune_cache()
 
-    if queries:
-        pool = ThreadPoolExecutor(max_workers=workers)
-        futures = {pool.submit(_invoke, q): i for i, q in enumerate(queries)}
-        hits_by_query: dict[int, list[dict]] = {}
-        try:
-            remaining = max(0.01, query_deadline - time.monotonic())
-            for fut in as_completed(futures, timeout=remaining):
-                try:
-                    hits = fut.result()
-                except WebSearchError as exc:
-                    err = exc
-                except (http.client.HTTPException, OSError):
-                    err = WebSearchError(
-                        "Connection to the web search service was interrupted.",
-                        "web_search_offline",
-                        503,
-                    )
-                except Exception:
-                    err = WebSearchError(
-                        "A web search query failed unexpectedly.",
-                        "web_search_upstream_error",
-                        502,
-                    )
-                else:
-                    queries_completed += 1
-                    hits_by_query[futures[fut]] = hits
-                    if time.monotonic() >= query_deadline:
-                        if queries_completed < len(queries):
-                            partial = True
-                            partial_reason = partial_reason or "web_search_timeout"
-                            partial_message = (
-                                partial_message
-                                or f"Time budget ({budget_s:.1f} s) reached; partial results."
-                            )
-                        break
-                    continue
-
-                if first_error is None:
-                    first_error = err
-                partial = True
-                partial_reason = partial_reason or err.code
-                partial_message = partial_message or err.message
-                if err.code in {"web_search_auth_error", "web_search_quota_exceeded"}:
-                    break
-        except TimeoutError:
-            partial = True
-            partial_reason = partial_reason or "web_search_timeout"
-            partial_message = (
-                partial_message
-                or f"Time budget ({budget_s:.1f} s) reached; showing results found so far."
-            )
-        finally:
-            pool.shutdown(wait=False, cancel_futures=True)
-
+    def _collect(round_result: _RoundResult) -> None:
         # Merge in query order, not completion order, so repeated scans of the same
-        # document combine source text identically (the 50k char cap is order-sensitive).
-        for idx in sorted(hits_by_query):
-            for hit in hits_by_query[idx]:
+        # document combine source text identically (the char cap is order-sensitive).
+        for idx in sorted(round_result.hits):
+            for hit in round_result.hits[idx]:
                 _append_source_hit(by_url, hit)
 
+    first = _run_queries(
+        queries, _invoke, max_workers=max_workers, deadline=query_deadline, budget_s=budget_s
+    )
+    _collect(first)
+    queries_completed = first.completed
+    partial = first.reason is not None
+    partial_reason = first.reason
+    partial_message = first.message
+
     if queries and queries_completed == 0:
-        if first_error is not None:
-            raise first_error
+        if first.error is not None:
+            raise first.error
         raise WebSearchError(
             "The web search service timed out before any query completed.",
             "web_search_timeout",
             504,
         )
 
-    matched_sources: list[dict] = []
-    for entry in by_url.values():
-        if time.monotonic() >= overall_deadline:
-            partial = True
-            partial_reason = partial_reason or "web_search_timeout"
-            partial_message = (
-                partial_message
-                or f"Time budget ({budget_s:.1f} s) reached during matching; partial results."
-            )
-            break
-        combined_web_text = "\n\n".join(entry["texts"])[:MAX_SOURCE_TEXT_CHARS]
-        spans_doc, _ = matched_spans(
-            doc_text, combined_web_text, "text", "text", preprocessor
+    memo: dict = {}
+    matched_sources, match_timed_out = _match_sources(
+        by_url, doc_text, preprocessor, min_match_words, overall_deadline, memo
+    )
+
+    # Follow-up round: re-search stretches no source matched, with exact-phrase queries.
+    followup_used = 0
+    followup_completed = 0
+    if not partial and not match_timed_out and time.monotonic() < query_deadline:
+        covered = _merge_spans(
+            [(int(s), int(e)) for src in matched_sources for s, e in src["spans"]]
         )
-        if not is_identical_text(doc_text, combined_web_text):
-            spans_doc = filter_by_word_count(doc_text, spans_doc, min_match_words)
-        merged = _merge_spans(spans_doc)
-        if not merged:
-            continue
-        coverage = _coverage_ratio(doc_text, merged)
-        if coverage <= 0.0:
-            continue
-        matched_sources.append(
-            {
-                "title": entry["title"],
-                "url": entry["url"],
-                "snippet": entry["snippet"],
-                "coverage": round(coverage, 4),
-                "spans": [[s, e] for s, e in merged],
-                "_chars": sum(e - s for s, e in merged),
-            }
+        followups = select_followup_queries(
+            doc_text, covered, math.ceil(resolved_max / 2), min_match_words
+        )
+        followup_used = len(followups)
+        if followups:
+            second = _run_queries(
+                followups,
+                _invoke,
+                max_workers=max_workers,
+                deadline=query_deadline,
+                budget_s=budget_s,
+            )
+            _collect(second)
+            followup_completed = second.completed
+            # Other follow-up failures are best-effort; running out of time or quota
+            # means the document was not fully searched, so say so.
+            if second.reason in {"web_search_timeout", "web_search_quota_exceeded"}:
+                partial = True
+                partial_reason = second.reason
+                partial_message = second.message
+            matched_sources, match_timed_out = _match_sources(
+                by_url, doc_text, preprocessor, min_match_words, overall_deadline, memo
+            )
+
+    if match_timed_out:
+        partial = True
+        partial_reason = partial_reason or "web_search_timeout"
+        partial_message = (
+            partial_message
+            or f"Time budget ({budget_s:.1f} s) reached during matching; partial results."
         )
 
     matched_sources.sort(key=lambda s: (s["coverage"], s["_chars"], s["url"]), reverse=True)
@@ -715,6 +856,8 @@ def run_web_search(
         "overall_similarity": round(overall, 4),
         "queries_used": len(queries),
         "queries_completed": queries_completed,
+        "followup_queries_used": followup_used,
+        "followup_queries_completed": followup_completed,
         "candidate_sentences_total": total_candidates,
         "sampled_char_ratio": round(sampled_ratio, 4),
         "max_queries": resolved_max,

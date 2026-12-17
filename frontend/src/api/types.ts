@@ -60,6 +60,8 @@ export interface WebSearchData {
   overall_similarity: number
   queries_used: number
   queries_completed?: number
+  followup_queries_used?: number
+  followup_queries_completed?: number
   candidate_sentences_total: number
   sampled_char_ratio: number
   max_queries: number
