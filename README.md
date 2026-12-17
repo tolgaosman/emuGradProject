@@ -9,8 +9,10 @@ and CLI) run 100% offline with zero network calls and no AI-generation
 detection. An optional, bounded **Web Search** workspace (Text mode only) can
 also query up to 20 distinctive passages via the Tavily Search API after
 explicit per-scan user consent when `TAVILY_API_KEY` is configured. Stretches no
-source matched are searched once more with exact-phrase queries (a follow-up round of
-at most half the query budget, skipped when the document is already fully covered).
+source matched are searched once more (a follow-up round of at most half the query
+budget, skipped when the document is already fully covered): an exact-phrase query per
+stretch, more distinctive sentences for longer stretches, and a search restricted to
+the sites that already matched, where a sibling article is often found.
 Matched pages for which search returned only a snippet are re-read in full through
 Tavily Extract (at most 10 URLs per step; Tavily fetches them, this server never does).
 

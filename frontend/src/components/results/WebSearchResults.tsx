@@ -140,7 +140,7 @@ export function WebSearchResults({
         </div>
       )}
 
-      {multi && !active && <WebOverview documents={documents} onOpen={setActiveName} />}
+      {multi && !active && <WebOverview documents={documents} threshold={threshold} onOpen={setActiveName} />}
 
       {multi && active && (
         <div className="web-doc-back">
@@ -166,9 +166,11 @@ export function WebSearchResults({
 
 function WebOverview({
   documents,
+  threshold,
   onOpen,
 }: {
   documents: WebDocument[]
+  threshold: number
   onOpen: (name: string) => void
 }) {
   return (
@@ -194,6 +196,7 @@ function WebOverview({
                   {formatPercent(score)}
                 </span>
                 <RiskPill score={score} identical={false} />
+                <span className="web-overview-flag">{isFlagged(score, threshold) && <ReviewFlag compact />}</span>
               </button>
             </li>
           )
@@ -354,7 +357,13 @@ function WebDocumentResult({ doc, minMatchWords }: { doc: WebDocument; minMatchW
                   <button
                     type="button"
                     className="web-source-btn"
-                    onClick={() => handleSelectSource(src.number)}
+                    onClick={() => {
+                      // Selecting a source also opens it; further clicks only step through its passages.
+                      if (safeHref && activeSource !== src.number) {
+                        window.open(safeHref, '_blank', 'noopener,noreferrer')
+                      }
+                      handleSelectSource(src.number)
+                    }}
                     aria-pressed={isSelected}
                   >
                     <span className="web-source-num num" aria-label={`Source ${src.number}`}>

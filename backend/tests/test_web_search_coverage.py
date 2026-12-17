@@ -214,7 +214,7 @@ def test_append_source_hit_merges_same_url_and_respects_caps():
 
 
 def test_append_source_hit_stops_at_source_limit(monkeypatch):
-    monkeypatch.setattr(web_search, "MAX_WEB_SOURCES", 2)
+    monkeypatch.setattr(web_search, "MAX_CANDIDATE_SOURCES", 2)
     by_url: dict = {}
     for i in range(5):
         web_search._append_source_hit(by_url, {"url": f"https://s{i}.example/", "text": "t"})
@@ -849,5 +849,147 @@ def test_normalize_web_source_text_is_linear_on_unclosed_markdown_links():
     t0 = time.perf_counter()
     cleaned = web_search.normalize_web_source_text(malformed, strip_citations=True)
     elapsed = time.perf_counter() - t0
-    assert elapsed < 0.25, f"Markdown normalizer took {elapsed:.2f}s (expected < 0.25s)"
+    # Linear work is ~0.1 s (~0.3 s under coverage tracing); a ReDoS takes many seconds.
+    assert elapsed < 1.0, f"Markdown normalizer took {elapsed:.2f}s (expected < 1s)"
     assert "read more" in cleaned
+
+
+# -- candidate cap, follow-up planning, site-restricted search ---------------
+
+
+def test_source_found_by_a_late_query_survives_many_unrelated_hits(pre):
+    doc = _sentences(10)
+    late = [s.strip() + "." for s in doc.split(".") if s.strip()][9]
+
+    def fake(q, _key):
+        if "topic9" in q:
+            return _page("https://late.test/", late)
+        tag = abs(hash(q)) % 10_000
+        return [
+            {"url": f"https://noise{tag}-{i}.test/", "title": "n", "snippet": "",
+             "text": "completely unrelated filler words about gardening tools"}
+            for i in range(8)
+        ]
+
+    result = web_search.run_web_search(doc, pre, query_fn=fake, max_queries=10)
+    assert [s["url"] for s in result["sources"]] == ["https://late.test/"]
+    assert result["overall_similarity"] > 0.05
+
+
+def test_reported_sources_are_capped_after_ranking(pre, monkeypatch):
+    monkeypatch.setattr(web_search, "MAX_WEB_SOURCES", 2)
+    doc = _sentences(4)
+    sentences = [s.strip() + "." for s in doc.split(".") if s.strip()]
+
+    def fake(q, _key):
+        i = next(n for n in range(4) if f"topic{n} " in q)
+        text = " ".join(sentences[: i + 1])  # source i covers sentences 0..i
+        return _page(f"https://s{i}.test/", text)
+
+    result = web_search.run_web_search(doc, pre, query_fn=fake, max_queries=4)
+    urls = [s["url"] for s in result["sources"]]
+    assert urls == ["https://s3.test/", "https://s2.test/"]
+    assert result["overall_similarity"] == result["sources"][0]["coverage"]
+
+
+def _gapped_text(small: int, large: int):
+    """Text = [small gap][3 covered sentences][large gap], built from `_sentences`."""
+    sentences = [s.strip() + "." for s in _sentences(small + 3 + large).split(".") if s.strip()]
+    first = " ".join(sentences[:small])
+    middle = " ".join(sentences[small : small + 3])
+    text = f"{first} {middle} " + " ".join(sentences[small + 3 :])
+    start = len(first) + 1
+    return text, [(start, start + len(middle))], sentences
+
+
+def test_plan_followup_queries_splits_the_budget_by_gap_length(pre):
+    text, covered, sentences = _gapped_text(4, 16)
+    already_sent = web_search._norm_query(sentences[12])
+    items = web_search.plan_followup_queries(
+        text, covered, 8, pre, min_match_words=6, sent={already_sent}
+    )
+    assert 4 <= len(items) <= 8
+    assert all(isinstance(q, str) for q in items)
+    assert already_sent not in {web_search._norm_query(q) for q in items}
+    in_small = sum(any(f"topic{i} " in q for i in range(4)) for q in items)
+    in_large = sum(any(f"topic{i} " in q for i in range(7, 23)) for q in items)
+    assert in_large > in_small >= 1
+    assert len({web_search._norm_query(q) for q in items}) == len(items)
+
+
+def test_plan_followup_queries_adds_site_restricted_queries(pre):
+    text, covered, _ = _gapped_text(4, 16)
+    items = web_search.plan_followup_queries(
+        text, covered, 5, pre, min_match_words=6, domains=["a.test", "a.test", "b.test"]
+    )
+    scoped = [q for q in items if not isinstance(q, str)]
+    assert len(scoped) == 2  # one per big gap
+    assert all(scope == ("a.test", "b.test") for _, scope in scoped)
+    assert len(items) <= 5
+    assert web_search.plan_followup_queries(text, covered, 0, pre) == []
+
+
+def test_split_by_weight_uses_largest_remainders():
+    assert web_search._split_by_weight(6, [1, 3]) == [2, 4]
+    assert web_search._split_by_weight(5, [2, 2, 1]) == [2, 2, 1]
+    assert web_search._split_by_weight(0, [1, 2]) == [0, 0]
+    assert web_search._split_by_weight(3, []) == []
+
+
+def test_followup_searches_matched_sites_for_a_missed_sibling_article(pre):
+    sentences = [s.strip() + "." for s in _sentences(10).split(".") if s.strip()]
+    doc = " ".join(sentences)
+    scoped_calls: list[list[str]] = []
+
+    def fake(q, _key, include_domains=None):
+        if include_domains:
+            scoped_calls.append(include_domains)
+            return _page("https://www.a.test/two", " ".join(sentences[3:]))
+        return _page("https://www.a.test/one", " ".join(sentences[:3]))
+
+    result = web_search.run_web_search(doc, pre, query_fn=fake, max_queries=2)
+    assert scoped_calls and scoped_calls[0] == ["a.test"]
+    assert {s["url"] for s in result["sources"]} == {
+        "https://www.a.test/one",
+        "https://www.a.test/two",
+    }
+    assert result["overall_similarity"] > 0.95
+
+
+def test_site_domain_and_keyword_detection():
+    assert web_search._site_domain("https://www.BirBes.com/x") == "birbes.com"
+    assert web_search._site_domain("not a url") is None
+    assert web_search._accepts_keyword(lambda q, k, include_domains=None: [], "include_domains")
+    assert web_search._accepts_keyword(lambda q, k, **kw: [], "include_domains")
+    assert not web_search._accepts_keyword(lambda q, k: [], "include_domains")
+    assert not web_search._accepts_keyword(print, "include_domains")
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("Bu rigor mortis başlangıcıdır.Rigor mortis göz kapaklarında başlar.",
+         ["Bu rigor mortis başlangıcıdır.", "Rigor mortis göz kapaklarında başlar."]),
+        ("Vatanı ve İklimi:Çok eski zamanlarda bilinir.",
+         ["Vatanı ve İklimi: Çok eski zamanlarda bilinir."]),  # colon: spaced, not split
+        ("Şirket A.Ş. Ankara merkezlidir.", ["Şirket A.Ş. Ankara merkezlidir."]),
+        ("Adres www.birbes.com ve oran 9.5 kadar.", ["Adres www.birbes.com ve oran 9.5 kadar."]),
+    ],
+)
+def test_glued_sentence_boundaries_are_split(text, expected):
+    assert web_search._split_prose_sentences(text) == expected
+
+
+def test_query_tavily_sends_include_domains_only_when_given(monkeypatch):
+    bodies: list[dict] = []
+
+    def fake(req, timeout=None):
+        bodies.append(json.loads(req.data.decode("utf-8")))
+        return _FakeResponse(json.dumps({"results": []}).encode("utf-8"))
+
+    monkeypatch.setattr(web_search.urllib.request, "urlopen", fake)
+    web_search.query_tavily("q", "tvly-key")
+    web_search.query_tavily("q", "tvly-key", include_domains=["birbes.com"])
+    assert "include_domains" not in bodies[0]
+    assert bodies[1]["include_domains"] == ["birbes.com"]
+    assert bodies[1]["max_results"] == web_search._RESULTS_PER_QUERY

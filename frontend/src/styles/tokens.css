@@ -93,7 +93,7 @@
   /* Layout */
   --header-h: 52px;
   --content-max: 100%;
-  --sidebar-w: 336px;
+  --sidebar-w: 352px;
 
   /* Motion */
   --ease-out: cubic-bezier(0.23, 1, 0.32, 1);

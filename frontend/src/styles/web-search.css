@@ -206,7 +206,7 @@
 
 .web-overview-row {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto auto auto;
+  grid-template-columns: minmax(0, 1fr) auto auto auto 1.25rem;
   align-items: center;
   gap: var(--space-4);
   width: 100%;
@@ -218,6 +218,11 @@
   text-align: left;
   cursor: pointer;
   transition: background-color var(--duration-fast) var(--ease-out);
+}
+
+.web-overview-flag {
+  display: inline-flex;
+  justify-content: center;
 }
 
 .web-overview-row:hover {

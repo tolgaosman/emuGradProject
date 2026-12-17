@@ -12,6 +12,7 @@ import contextlib
 import hashlib
 import html
 import http.client
+import inspect
 import json
 import math
 import os
@@ -48,6 +49,12 @@ DEFAULT_TOTAL_BUDGET_S = 45.0
 MAX_CONCURRENCY = 5
 #: Hard caps against huge scraped pages or excessive distinct sources.
 MAX_WEB_SOURCES = 40
+#: Distinct URLs kept while collecting search hits. Separate from (and larger than)
+#: `MAX_WEB_SOURCES`, which caps the *reported* sources: 20 queries return ~100
+#: distinct URLs, and a shared cap silently dropped every hit for the end of the
+#: document and the whole follow-up round. Unmatched candidates are pruned
+#: between rounds, so this bounds a single round.
+MAX_CANDIDATE_SOURCES = 200
 MAX_SOURCE_TEXT_CHARS = 200_000
 #: Matched sources whose `/search` hits carried only a snippet are re-read in full
 #: through Tavily Extract; at most this many per enrichment step (Extract's cap is 20).
@@ -60,7 +67,7 @@ DEFAULT_CACHE_TTL_S = 86_400.0
 _CACHE_DIR: str | None = None  # tests override; default is `<output dir>/web_cache`
 _CACHE_VERSION = "v2"
 _SEARCH_DEPTH = "basic"
-_RESULTS_PER_QUERY = 5
+_RESULTS_PER_QUERY = 8  # a basic search costs one credit whatever max_results is
 
 _MAX_QUERY_WORDS = 28
 _MAX_QUERY_CHARS = 260
@@ -68,6 +75,14 @@ _QUERY_WINDOW_STRIDE = 22
 _MAX_FOLLOWUP_WORDS = 12
 _MAX_FOLLOWUP_CHARS = 140
 _MIN_THIN_SHARED_STEMS = 4
+#: A gap this long (in words) is treated as a missed passage worth several
+#: follow-up queries, not a stray unmatched sentence.
+_FOLLOWUP_BIG_GAP_WORDS = 25
+_FOLLOWUP_SITE_GAPS = 2
+_FOLLOWUP_MAX_DOMAINS = 5
+#: A sentence boundary with the space lost (`bitti.Sonra`, `İklimi:Çok`), common in
+#: text pasted from web pages whose paragraphs were separate HTML elements.
+_GLUED_BOUNDARY_RE = re.compile(r"(?<=[^\W\d_]{2}[.!?:])(?=[^\W\d_])")
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
 _PARAGRAPH_SPLIT_RE = re.compile(r"\r?\n[ \t]*\r?\n+")
 _LINEBREAK_HYPHEN_RE = re.compile(r"([^\W\d_])-\r?\n[ \t]*([^\W\d_])")
@@ -176,7 +191,10 @@ def prune_cache() -> int:
     Each entry can hold up to ~250 kB of page text, so without this the cache
     folder would grow for as long as the server runs. Returns files removed.
     """
-    cutoff = time.time() - default_cache_ttl_s()
+    ttl = default_cache_ttl_s()
+    # With the cache off everything goes; no clock comparison (file mtimes on
+    # Windows can land a hair after `time.time()`).
+    cutoff = math.inf if ttl <= 0 else time.time() - ttl
     removed = 0
     try:
         entries = list(os.scandir(_cache_dir()))
@@ -384,9 +402,19 @@ def _ends_with_abbreviation(fragment: str) -> bool:
     return bool(re.fullmatch(r"(?:[^\W\d_]\.){1,4}", lowered))
 
 
+def _unglue_boundary(match: re.Match) -> str:
+    """Insert the missing space in `word.Next` (lowercase letter, then uppercase).
+
+    Initials (`A.Ş.`), hostnames (`www.site.com`) and decimals never qualify.
+    """
+    text, pos = match.string, match.start()
+    return " " if text[pos].isupper() and text[pos - 2].islower() else ""
+
+
 def _split_prose_sentences(text: str) -> list[str]:
     """Segment prose into sentences, tolerating PDF soft line-wraps and abbreviations."""
     joined = _LINEBREAK_HYPHEN_RE.sub(r"\1\2", text)
+    joined = _GLUED_BOUNDARY_RE.sub(_unglue_boundary, joined)
     sentences: list[str] = []
     for para in _PARAGRAPH_SPLIT_RE.split(joined):
         lines = [ln.strip() for ln in para.splitlines() if ln.strip()]
@@ -571,22 +599,22 @@ def query_tavily(
     *,
     max_results: int = _RESULTS_PER_QUERY,
     timeout_s: float = DEFAULT_TIMEOUT_S,
+    include_domains: list[str] | None = None,
 ) -> list[dict]:
     """Call `POST https://api.tavily.com/search` with `include_raw_content: true`.
 
-    Never fetches arbitrary third-party URLs; only reads text returned by Tavily.
+    `include_domains` restricts the search to those sites (Tavily filters; this
+    server still never fetches arbitrary third-party URLs).
     """
-    body = _tavily_post(
-        TAVILY_SEARCH_URL,
-        {
-            "query": query,
-            "search_depth": _SEARCH_DEPTH,
-            "include_raw_content": True,
-            "max_results": max_results,
-        },
-        api_key,
-        timeout_s,
-    )
+    payload: dict = {
+        "query": query,
+        "search_depth": _SEARCH_DEPTH,
+        "include_raw_content": True,
+        "max_results": max_results,
+    }
+    if include_domains:
+        payload["include_domains"] = list(include_domains)
+    body = _tavily_post(TAVILY_SEARCH_URL, payload, api_key, timeout_s)
     results = body.get("results") if isinstance(body, dict) else None
     if not isinstance(results, list):
         return []
@@ -727,7 +755,7 @@ def _append_source_hit(by_url: dict[str, dict], hit: dict) -> None:
     key = canonical_url_key(url)
     existing = by_url.get(key)
     if existing is None:
-        if len(by_url) >= MAX_WEB_SOURCES:
+        if len(by_url) >= MAX_CANDIDATE_SOURCES:
             return
         by_url[key] = {
             "title": _clean_text(hit.get("title"), limit=200) or url,
@@ -762,7 +790,7 @@ class _RoundResult:
 
 
 def _run_queries(
-    queries: list[str],
+    queries: list,
     invoke,
     *,
     max_workers: int,
@@ -980,6 +1008,117 @@ def _enrich_thin_sources(
     return enriched
 
 
+def _uncovered_gaps(text: str, covered: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Return the `(start, end)` stretches of `text` outside every covered span."""
+    gaps: list[tuple[int, int]] = []
+    pos = 0
+    for start, end in sorted(covered):
+        if start > pos:
+            gaps.append((pos, start))
+        pos = max(pos, end)
+    if pos < len(text):
+        gaps.append((pos, len(text)))
+    return gaps
+
+
+def _norm_query(query: str) -> str:
+    return " ".join(fold_text(query.strip('"')).split())
+
+
+def _site_domain(url: str) -> str | None:
+    host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    if host.startswith("www."):
+        host = host[4:]
+    return host or None
+
+
+def _split_by_weight(total: int, weights: list[int]) -> list[int]:
+    """Split `total` across `weights` proportionally (largest-remainder method)."""
+    weight_sum = sum(weights)
+    if total <= 0 or weight_sum <= 0:
+        return [0] * len(weights)
+    exact = [total * w / weight_sum for w in weights]
+    shares = [int(x) for x in exact]
+    order = sorted(range(len(weights)), key=lambda i: (-(exact[i] - shares[i]), i))
+    for i in order[: total - sum(shares)]:
+        shares[i] += 1
+    return shares
+
+
+def plan_followup_queries(
+    text: str,
+    covered: list[tuple[int, int]],
+    budget: int,
+    preprocessor,
+    min_match_words: int = DEFAULT_MIN_MATCH_WORDS,
+    *,
+    sent: set[str] | None = None,
+    domains: list[str] | None = None,
+) -> list:
+    """Spend the follow-up budget on the stretches of `text` no source matched.
+
+    Returns plain query strings and `(query, domains)` pairs (search restricted to
+    the sites that already matched, where a sibling article is likely). In order:
+    1. one site-restricted query for each of the largest missed passages;
+    2. the exact-phrase query per gap (`select_followup_queries`), up to half of
+       what is left;
+    3. the rest split across the missed passages by length, as distinctive
+       sentences spread through each one, skipping queries already `sent`.
+    """
+    if budget <= 0:
+        return []
+    seen = set(sent or ())
+    items: list = []
+
+    def _take(query: str, scope: tuple[str, ...] = ()) -> bool:
+        norm = _norm_query(query)
+        if not norm or (not scope and norm in seen) or len(items) >= budget:
+            return False
+        if not scope:
+            seen.add(norm)
+        items.append((query, scope) if scope else query)
+        return True
+
+    big_gaps = [
+        (start, end, n)
+        for start, end in _uncovered_gaps(text, covered)
+        if (n := len(_WORD_RE.findall(text[start:end]))) >= _FOLLOWUP_BIG_GAP_WORDS
+    ]
+    by_size = sorted(big_gaps, key=lambda g: (-g[2], g[0]))
+
+    scope = tuple(dict.fromkeys(domains or ()))[:_FOLLOWUP_MAX_DOMAINS]
+    if scope:
+        for start, end, _ in by_size[:_FOLLOWUP_SITE_GAPS]:
+            best, _, _ = select_distinctive_queries(
+                text[start:end], preprocessor, max_queries=1, min_match_words=min_match_words
+            )
+            if best:
+                _take(best[0], scope)
+
+    quoted_budget = max(1, (budget - len(items)) // 2) if budget > len(items) else 0
+    for query in select_followup_queries(text, covered, quoted_budget, min_match_words):
+        _take(query)
+
+    shares = _split_by_weight(budget - len(items), [n for _, _, n in big_gaps])
+    for (start, end, _), share in zip(big_gaps, shares, strict=True):
+        if share <= 0:
+            continue
+        pool, _, _ = select_distinctive_queries(
+            text[start:end],
+            preprocessor,
+            max_queries=MAX_MAX_QUERIES,
+            min_match_words=min_match_words,
+        )
+        fresh = [q for q in pool if _norm_query(q) not in seen]
+        if not fresh:
+            continue
+        step = len(fresh) / share
+        picks = dict.fromkeys(fresh[min(len(fresh) - 1, int(i * step))] for i in range(share))
+        for query in picks:
+            _take(query)
+    return items
+
+
 def select_followup_queries(
     text: str,
     covered: list[tuple[int, int]],
@@ -995,14 +1134,7 @@ def select_followup_queries(
     if budget <= 0:
         return []
     floor = max(6, min(min_match_words, _MAX_FOLLOWUP_WORDS)) if min_match_words > 0 else 6
-    gaps: list[tuple[int, int]] = []
-    pos = 0
-    for start, end in sorted(covered):
-        if start > pos:
-            gaps.append((pos, start))
-        pos = max(pos, end)
-    if pos < len(text):
-        gaps.append((pos, len(text)))
+    gaps = _uncovered_gaps(text, covered)
 
     candidates: list[tuple[int, int, str]] = []
     for g_start, g_end in gaps:
@@ -1033,6 +1165,14 @@ def select_followup_queries(
             seen.add(norm)
             queries.append(f'"{query}"')
     return queries
+
+
+def _accepts_keyword(fn, name: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(p.name == name or p.kind is inspect.Parameter.VAR_KEYWORD for p in params)
 
 
 def run_web_search(
@@ -1089,16 +1229,24 @@ def run_web_search(
     query_deadline = started + (budget_s * 0.80 if budget_s > 2.0 else budget_s * 0.88)
     enrich_deadline = started + (budget_s * 0.94 if budget_s > 2.0 else budget_s * 0.95)
 
-    def _invoke(q: str) -> list[dict]:
+    def _invoke(item) -> list[dict]:
+        q, scope = (item, ()) if isinstance(item, str) else item
         if caller is _REAL_QUERY_TAVILY:
-            cached = _cache_get(q)
+            cache_key = f"{q}|site:{','.join(scope)}" if scope else q
+            cached = _cache_get(cache_key)
             if cached is not None:
                 return cached
             req_timeout = max(0.2, min(DEFAULT_TIMEOUT_S, query_deadline - time.monotonic()))
-            fresh = query_tavily(q, api_key, timeout_s=req_timeout)
-            _cache_put(q, fresh)
+            fresh = query_tavily(
+                q, api_key, timeout_s=req_timeout, include_domains=list(scope) or None
+            )
+            _cache_put(cache_key, fresh)
             return fresh
+        if scope:
+            return caller(q, api_key, include_domains=list(scope))
         return caller(q, api_key)
+
+    site_search = caller is _REAL_QUERY_TAVILY or _accepts_keyword(caller, "include_domains")
 
     if caller is _REAL_QUERY_TAVILY:
         prune_cache()
@@ -1191,16 +1339,29 @@ def run_web_search(
     )
     if not match_timed_out:
         matched_sources, match_timed_out = _enrich(matched_sources)
+    # Drop candidates that matched nothing, so the follow-up round has room and
+    # memory stays bounded; a URL that turns up again is simply re-added.
+    matched_keys = {canonical_url_key(src["url"]) for src in matched_sources}
+    for key in [k for k in by_url if k not in matched_keys]:
+        del by_url[key]
 
-    # Follow-up round: re-search stretches no source matched, with exact-phrase queries.
+    # Follow-up round: re-search the stretches no source matched.
     followup_used = 0
     followup_completed = 0
     if not partial and not match_timed_out and time.monotonic() < query_deadline:
         covered = _merge_spans(
             [(int(s), int(e)) for src in matched_sources for s, e in src["spans"]]
         )
-        followups = select_followup_queries(
-            doc_text, covered, math.ceil(resolved_max / 2), min_match_words
+        ranked = sorted(matched_sources, key=lambda src: -src["coverage"])
+        domains = [d for src in ranked if (d := _site_domain(src["url"]))] if site_search else []
+        followups = plan_followup_queries(
+            doc_text,
+            covered,
+            math.ceil(resolved_max / 2),
+            preprocessor,
+            min_match_words,
+            sent={_norm_query(q) for q in queries},
+            domains=domains,
         )
         followup_used = len(followups)
         if followups:
@@ -1234,6 +1395,7 @@ def run_web_search(
         )
 
     matched_sources.sort(key=lambda s: (s["coverage"], s["_chars"], s["url"]), reverse=True)
+    matched_sources = matched_sources[:MAX_WEB_SOURCES]
     sources: list[dict] = []
     all_spans: list[tuple[int, int]] = []
     for idx, src in enumerate(matched_sources, start=1):
