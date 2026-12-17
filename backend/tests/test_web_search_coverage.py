@@ -545,3 +545,127 @@ def test_matches_beyond_the_old_50k_char_cap_are_found(pre):
         doc, pre, query_fn=lambda *_: _page("https://long.test/", page), max_queries=2
     )
     assert result["overall_similarity"] > 0.9
+
+
+# -- Tavily Extract enrichment for snippet-only sources -----------------------
+
+
+def _thin(url, text):
+    return [{"url": url, "title": url, "snippet": "", "text": text, "full": False}]
+
+
+def test_snippet_only_source_is_reread_in_full_via_extract(pre):
+    doc = _sentences(4)
+    first_sentence = doc.split(". ")[0] + "."
+    calls: list[list[str]] = []
+
+    def extract(urls, _key):
+        calls.append(list(urls))
+        return {"https://thin.test/a": doc}
+
+    result = web_search.run_web_search(
+        doc, pre, query_fn=lambda *_: _thin("https://thin.test/a", first_sentence),
+        extract_fn=extract, max_queries=4,
+    )
+    assert calls == [["https://thin.test/a"]]
+    assert result["extracted_sources"] == 1
+    assert result["overall_similarity"] == 1.0
+    assert result["followup_queries_used"] == 0
+
+
+def test_extract_skips_full_and_unmatched_sources(pre):
+    doc = _sentences(3)
+    calls: list[list[str]] = []
+
+    def fake(_q, _key):
+        return [
+            {"url": "https://full.test/", "title": "F", "snippet": "", "text": doc, "full": True},
+            *_thin("https://other.test/", "gardening advice about tomatoes and soil today"),
+        ]
+
+    result = web_search.run_web_search(
+        doc, pre, query_fn=fake, extract_fn=lambda u, _k: calls.append(u) or {}, max_queries=3
+    )
+    assert calls == []
+    assert result["extracted_sources"] == 0
+
+
+def test_extract_failure_keeps_snippet_results(pre):
+    doc = _sentences(4)
+    first_sentence = doc.split(". ")[0] + "."
+
+    def boom(_urls, _key):
+        raise web_search.WebSearchError("quota", "web_search_quota_exceeded", 429)
+
+    result = web_search.run_web_search(
+        doc, pre, query_fn=lambda *_: _thin("https://thin.test/a", first_sentence),
+        extract_fn=boom, max_queries=4,
+    )
+    assert result["partial"] is False
+    assert result["extracted_sources"] == 0
+    assert len(result["sources"]) == 1
+
+
+def test_extract_is_capped_and_each_url_tried_once():
+    by_url, matched = {}, []
+    for i in range(web_search.MAX_EXTRACT_URLS + 5):
+        url = f"https://s{i}.test/"
+        web_search._append_source_hit(by_url, _thin(url, f"text {i}")[0])
+        matched.append({"url": url, "_chars": i})
+    calls: list[list[str]] = []
+    attempted: set[str] = set()
+    extract = lambda urls: calls.append(urls) or {}  # noqa: E731
+    assert web_search._enrich_thin_sources(by_url, matched, extract, attempted) == 0
+    assert len(calls[0]) == web_search.MAX_EXTRACT_URLS
+    assert "https://s14.test/" in calls[0]  # largest matches first
+    web_search._enrich_thin_sources(by_url, matched, extract, attempted)
+    assert len(calls[1]) == 5 and not set(calls[0]) & set(calls[1])
+
+
+def test_extract_tavily_sanitizes_response(monkeypatch):
+    _respond(monkeypatch, {"results": [
+        {"url": "https://ok.test/a", "raw_content": "full page text"},
+        {"url": "javascript:alert(1)", "raw_content": "x"},
+        {"url": "https://empty.test/", "raw_content": "   "},
+        "junk",
+    ]})
+    out = web_search.extract_tavily(["https://ok.test/a", "ftp://nope"], "k")
+    assert out == {"https://ok.test/a": "full page text"}
+    assert web_search.extract_tavily(["notaurl"], "k") == {}
+
+
+@pytest.mark.parametrize(("status", "code"), [(401, "web_search_auth_error"),
+                                              (429, "web_search_quota_exceeded")])
+def test_extract_tavily_maps_http_errors(monkeypatch, status, code):
+    _raise(monkeypatch, urllib.error.HTTPError("u", status, "x", {}, None))
+    with pytest.raises(web_search.WebSearchError) as info:
+        web_search.extract_tavily(["https://ok.test/"], "k")
+    assert info.value.code == code
+
+
+def test_query_tavily_marks_full_page_hits(monkeypatch):
+    _respond(monkeypatch, {"results": [
+        {"url": "https://a.test/", "title": "A", "content": "snip", "raw_content": "whole page"},
+        {"url": "https://b.test/", "title": "B", "content": "only a snippet", "raw_content": None},
+    ]})
+    hits = web_search.query_tavily("q", "k")
+    assert [(h["url"], h["full"]) for h in hits] == [("https://a.test/", True),
+                                                     ("https://b.test/", False)]
+
+
+def test_real_path_caches_extract_results(pre, monkeypatch):
+    monkeypatch.setenv("TAVILY_API_KEY", "k")
+    monkeypatch.setenv("WEB_SEARCH_CACHE_TTL_S", "100")
+    doc = _sentences(4)
+    first_sentence = doc.split(". ")[0] + "."
+    extract_calls: list[list[str]] = []
+    monkeypatch.setattr(web_search, "query_tavily",
+                        lambda *_a, **_k: _thin("https://thin.test/a", first_sentence))
+    monkeypatch.setattr(web_search, "_REAL_QUERY_TAVILY", web_search.query_tavily)
+    monkeypatch.setattr(web_search, "extract_tavily",
+                        lambda urls, *_a, **_k: extract_calls.append(urls)
+                        or {"https://thin.test/a": doc})
+    for _ in range(2):
+        result = web_search.run_web_search(doc, pre, max_queries=4)
+        assert result["overall_similarity"] == 1.0
+    assert extract_calls == [["https://thin.test/a"]]

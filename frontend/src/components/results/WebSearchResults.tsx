@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { downloadFile, exportUrls } from '../../api/client'
 import type { CheckResponse, WebDocument } from '../../api/types'
 import { useToast } from '../../hooks/useToast'
@@ -194,7 +194,24 @@ function WebDocumentResult({ doc, minMatchWords }: { doc: WebDocument; minMatchW
     [passages],
   )
 
-  const handleSelectSource = (sourceNumber: number) => {
+  const clearSelection = () => {
+    setActiveSource(null)
+    setActivePassageId(null)
+  }
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') clearSelection()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [])
+
+  const handleSelectSource = (sourceNumber: number, toggle = true) => {
+    if (toggle && activeSource === sourceNumber) {
+      clearSelection()
+      return
+    }
     setActiveSource(sourceNumber)
     const first = passages.find((p) => p.source_numbers.includes(sourceNumber))
     setActivePassageId(first ? first.id : null)
@@ -202,6 +219,10 @@ function WebDocumentResult({ doc, minMatchWords }: { doc: WebDocument; minMatchW
   }
 
   const handleSelectPassage = (passageId: number) => {
+    if (activePassageId === passageId) {
+      clearSelection()
+      return
+    }
     setActivePassageId(passageId)
     const passage = passages.find((p) => p.id === passageId)
     if (!passage || passage.source_numbers.length === 0) return
@@ -289,7 +310,10 @@ function WebDocumentResult({ doc, minMatchWords }: { doc: WebDocument; minMatchW
                   <button
                     type="button"
                     className="web-source-btn"
-                    onClick={() => handleSelectSource(src.number)}
+                    onClick={() => {
+                      handleSelectSource(src.number, false)
+                      if (safeHref) window.open(safeHref, '_blank', 'noopener,noreferrer')
+                    }}
                     aria-pressed={isSelected}
                   >
                     <span className="web-source-num num" aria-label={`Source ${src.number}`}>

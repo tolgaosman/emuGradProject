@@ -62,6 +62,7 @@ export interface WebSearchData {
   queries_completed?: number
   followup_queries_used?: number
   followup_queries_completed?: number
+  extracted_sources?: number
   candidate_sentences_total: number
   sampled_char_ratio: number
   max_queries: number

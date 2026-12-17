@@ -2,8 +2,9 @@
 
 Deliberate, bounded exception to the offline-only rule:
 only invoked from `POST /api/check-web` after explicit per-scan user consent
-and only ever contacts `https://api.tavily.com/search`. Arbitrary URLs
-returned by Tavily are never fetched from this server.
+and only ever contacts `https://api.tavily.com` (`/search`, and `/extract` to
+read the full text of a matched page that `/search` returned only a snippet
+for). Arbitrary URLs returned by Tavily are never fetched from this server.
 """
 from __future__ import annotations
 
@@ -31,6 +32,7 @@ from .similarity_index import (
 )
 
 TAVILY_SEARCH_URL = "https://api.tavily.com/search"
+TAVILY_EXTRACT_URL = "https://api.tavily.com/extract"
 DEFAULT_MAX_QUERIES = 20
 MIN_MAX_QUERIES = 1
 MAX_MAX_QUERIES = 30
@@ -45,6 +47,9 @@ MAX_CONCURRENCY = 4
 #: Hard caps against huge scraped pages or excessive distinct sources.
 MAX_WEB_SOURCES = 40
 MAX_SOURCE_TEXT_CHARS = 200_000
+#: Matched sources whose `/search` hits carried only a snippet are re-read in full
+#: through Tavily Extract; at most this many per enrichment step (Extract's cap is 20).
+MAX_EXTRACT_URLS = 10
 
 DEFAULT_CACHE_TTL_S = 86_400.0
 #: Tavily responses are cached on disk so repeating a scan yields identical results
@@ -308,28 +313,12 @@ def select_distinctive_queries(
     return selected, total, min(1.0, sampled_chars / doc_len)
 
 
-def query_tavily(
-    query: str,
-    api_key: str,
-    *,
-    max_results: int = _RESULTS_PER_QUERY,
-    timeout_s: float = DEFAULT_TIMEOUT_S,
-) -> list[dict]:
-    """Call `POST https://api.tavily.com/search` with `include_raw_content: true`.
-
-    Never fetches arbitrary third-party URLs; only reads text returned by Tavily.
-    """
-    payload = json.dumps(
-        {
-            "query": query,
-            "search_depth": _SEARCH_DEPTH,
-            "include_raw_content": True,
-            "max_results": max_results,
-        }
-    ).encode("utf-8")
+def _tavily_post(endpoint: str, payload: dict, api_key: str, timeout_s: float):
+    """POST `payload` to a Tavily endpoint; map every failure to `WebSearchError`."""
+    data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
-        TAVILY_SEARCH_URL,
-        data=payload,
+        endpoint,
+        data=data,
         headers={
             "Content-Type": "application/json",
             "Authorization": f"Bearer {api_key}",
@@ -391,6 +380,31 @@ def query_tavily(
             502,
         ) from None
 
+    return body
+
+
+def query_tavily(
+    query: str,
+    api_key: str,
+    *,
+    max_results: int = _RESULTS_PER_QUERY,
+    timeout_s: float = DEFAULT_TIMEOUT_S,
+) -> list[dict]:
+    """Call `POST https://api.tavily.com/search` with `include_raw_content: true`.
+
+    Never fetches arbitrary third-party URLs; only reads text returned by Tavily.
+    """
+    body = _tavily_post(
+        TAVILY_SEARCH_URL,
+        {
+            "query": query,
+            "search_depth": _SEARCH_DEPTH,
+            "include_raw_content": True,
+            "max_results": max_results,
+        },
+        api_key,
+        timeout_s,
+    )
     results = body.get("results") if isinstance(body, dict) else None
     if not isinstance(results, list):
         return []
@@ -404,11 +418,8 @@ def query_tavily(
             continue
         raw_content = item.get("raw_content")
         snippet = _clean_text(item.get("content"), limit=320)
-        page_text = (
-            raw_content
-            if isinstance(raw_content, str) and raw_content.strip()
-            else (item.get("content") or "")
-        )
+        full = isinstance(raw_content, str) and bool(raw_content.strip())
+        page_text = raw_content if full else (item.get("content") or "")
         if not isinstance(page_text, str) or not page_text.strip():
             continue
         title = _clean_text(item.get("title"), limit=200) or url
@@ -418,12 +429,43 @@ def query_tavily(
                 "url": url,
                 "snippet": snippet,
                 "text": page_text[:MAX_SOURCE_TEXT_CHARS],
+                "full": full,
             }
         )
     return sanitized
 
 
 _REAL_QUERY_TAVILY = query_tavily
+
+
+def extract_tavily(
+    urls: list[str], api_key: str, *, timeout_s: float = DEFAULT_TIMEOUT_S
+) -> dict[str, str]:
+    """Fetch full page text for `urls` via `POST https://api.tavily.com/extract`.
+
+    `/search` sometimes returns only a ~160-char snippet for a page (no
+    `raw_content`); Extract returns the whole article. Tavily fetches the page,
+    so this server still never contacts a third-party URL itself. Returns
+    `{url: text}` for the URLs Tavily could read; failed URLs are left out.
+    """
+    batch = [u for u in (sanitize_http_url(u) for u in urls) if u][:MAX_EXTRACT_URLS]
+    if not batch:
+        return {}
+    body = _tavily_post(
+        TAVILY_EXTRACT_URL, {"urls": batch, "extract_depth": "basic"}, api_key, timeout_s
+    )
+    results = body.get("results") if isinstance(body, dict) else None
+    out: dict[str, str] = {}
+    for item in results if isinstance(results, list) else []:
+        if not isinstance(item, dict):
+            continue
+        url = sanitize_http_url(item.get("url"))
+        text = item.get("raw_content")
+        if url and isinstance(text, str) and text.strip():
+            out[url] = text[:MAX_SOURCE_TEXT_CHARS]
+    return out
+
+
 
 
 def build_attributed_passages(sources: list[dict]) -> list[dict]:
@@ -509,8 +551,10 @@ def _append_source_hit(by_url: dict[str, dict], hit: dict) -> None:
             "snippet": _clean_text(hit.get("snippet"), limit=320),
             "texts": [text],
             "total_chars": len(text),
+            "has_full": bool(hit.get("full")),
         }
         return
+    existing["has_full"] = existing.get("has_full", False) or bool(hit.get("full"))
     remaining = MAX_SOURCE_TEXT_CHARS - existing["total_chars"]
     if remaining > 0 and text not in existing["texts"]:
         clipped = text[:remaining]
@@ -649,6 +693,45 @@ def _match_one_source(
     }
 
 
+def _enrich_thin_sources(
+    by_url: dict[str, dict], matched: list[dict], extract, attempted: set[str]
+) -> int:
+    """Replace snippet-only text of matched sources with full page text via `extract`.
+
+    Best-effort: any failure leaves the sources as they were. Each URL is tried
+    at most once per scan (`attempted`). Returns how many sources gained text.
+    """
+    thin: list[tuple[int, str]] = []
+    for src in matched:
+        key = canonical_url_key(src["url"])
+        entry = by_url.get(key)
+        if entry is None or entry.get("has_full") or key in attempted:
+            continue
+        thin.append((src["_chars"], key))
+    thin.sort(key=lambda item: (-item[0], item[1]))
+    keys = [key for _, key in thin[:MAX_EXTRACT_URLS]]
+    if not keys:
+        return 0
+    attempted.update(keys)
+    try:
+        pages = extract([by_url[k]["url"] for k in keys])
+    except Exception:  # noqa: BLE001 - enrichment must never break a scan
+        return 0
+    by_key = {canonical_url_key(u): t for u, t in pages.items()}
+    enriched = 0
+    for key in keys:
+        text = by_key.get(key)
+        if not text:
+            continue
+        entry = by_url[key]
+        kept = [t for t in entry["texts"] if t not in text]
+        entry["texts"] = [text, *kept]
+        entry["total_chars"] = sum(len(t) for t in entry["texts"])
+        entry["has_full"] = True
+        enriched += 1
+    return enriched
+
+
 def select_followup_queries(
     text: str,
     covered: list[tuple[int, int]],
@@ -707,6 +790,7 @@ def run_web_search(
     total_budget_s: float | None = None,
     max_workers: int = MAX_CONCURRENCY,
     query_fn=None,
+    extract_fn=None,
 ) -> dict:
     """Search distinctive passages of `doc_text` on Tavily with bounded concurrency and time.
 
@@ -744,6 +828,7 @@ def run_web_search(
 
     caller = query_fn or query_tavily
     by_url: dict[str, dict] = {}
+    memo: dict = {}
     started = time.monotonic()
     overall_deadline = started + budget_s
     query_deadline = started + (budget_s * 0.85 if budget_s > 2.0 else budget_s * 0.9)
@@ -761,6 +846,41 @@ def run_web_search(
 
     if caller is _REAL_QUERY_TAVILY:
         prune_cache()
+
+    def _extract(urls: list[str]) -> dict[str, str]:
+        if extract_fn is not None:
+            return extract_fn(urls, api_key)
+        out: dict[str, str] = {}
+        missing: list[str] = []
+        for url in urls:
+            cached = _cache_get("extract:" + url)
+            if cached:
+                out[url] = str(cached[0].get("text") or "")
+            else:
+                missing.append(url)
+        if missing:
+            req_timeout = max(0.2, min(DEFAULT_TIMEOUT_S * 2, query_deadline - time.monotonic()))
+            fresh = extract_tavily(missing, api_key, timeout_s=req_timeout)
+            for url, text in fresh.items():
+                _cache_put("extract:" + url, [{"text": text}])
+            out.update(fresh)
+        return out
+
+    can_extract = extract_fn is not None or caller is _REAL_QUERY_TAVILY
+    extract_attempted: set[str] = set()
+    extracted_sources = 0
+
+    def _enrich(matched: list[dict]) -> tuple[list[dict], bool]:
+        nonlocal extracted_sources
+        if not can_extract or time.monotonic() >= query_deadline:
+            return matched, False
+        gained = _enrich_thin_sources(by_url, matched, _extract, extract_attempted)
+        extracted_sources += gained
+        if not gained:
+            return matched, False
+        return _match_sources(
+            by_url, doc_text, preprocessor, min_match_words, overall_deadline, memo
+        )
 
     def _collect(round_result: _RoundResult) -> None:
         # Merge in query order, not completion order, so repeated scans of the same
@@ -787,10 +907,11 @@ def run_web_search(
             504,
         )
 
-    memo: dict = {}
     matched_sources, match_timed_out = _match_sources(
         by_url, doc_text, preprocessor, min_match_words, overall_deadline, memo
     )
+    if not match_timed_out:
+        matched_sources, match_timed_out = _enrich(matched_sources)
 
     # Follow-up round: re-search stretches no source matched, with exact-phrase queries.
     followup_used = 0
@@ -822,6 +943,8 @@ def run_web_search(
             matched_sources, match_timed_out = _match_sources(
                 by_url, doc_text, preprocessor, min_match_words, overall_deadline, memo
             )
+            if not match_timed_out:
+                matched_sources, match_timed_out = _enrich(matched_sources)
 
     if match_timed_out:
         partial = True
@@ -858,6 +981,7 @@ def run_web_search(
         "queries_completed": queries_completed,
         "followup_queries_used": followup_used,
         "followup_queries_completed": followup_completed,
+        "extracted_sources": extracted_sources,
         "candidate_sentences_total": total_candidates,
         "sampled_char_ratio": round(sampled_ratio, 4),
         "max_queries": resolved_max,

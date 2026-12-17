@@ -11,6 +11,8 @@ also query up to 20 distinctive passages via the Tavily Search API after
 explicit per-scan user consent when `TAVILY_API_KEY` is configured. Stretches no
 source matched are searched once more with exact-phrase queries (a follow-up round of
 at most half the query budget, skipped when the document is already fully covered).
+Matched pages for which search returned only a snippet are re-read in full through
+Tavily Extract (at most 10 URLs per step; Tavily fetches them, this server never does).
 
 ## Features
 
